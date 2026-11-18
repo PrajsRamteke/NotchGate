@@ -160,24 +160,33 @@ final class IslandViewModel {
         switch change {
         case .added(let request):
             guard !store.isParked(request.id) else { return }
-            if store.pendingCount == 1 { isCollapsedByUser = !settings.autoExpand }
             if case .completion = request.kind {
-                scheduleParking(request.id)
                 playFinishedSound()
+                // "Claude is done" never covers an alert that Claude is blocked.
+                if store.notice?.blocksClaude == true { return store.park(request.id) }
+                if store.pendingCount == 1 { isCollapsedByUser = !settings.autoExpand }
+                scheduleParking(request.id)
                 return
             }
+            if store.pendingCount == 1 { isCollapsedByUser = !settings.autoExpand }
             playAttentionSound()
         case .removed(_, let answered):
             if answered, settings.playSound { SoundPlayer.play(.resolve, volume: 0.2) }
             if !store.hasPending { isCollapsedByUser = false }
+        case .parked:
+            break // Nothing to hear or reopen; the coordinator resyncs the hotkeys.
         }
     }
 
     /// Claude is blocked in the terminal on something not shown as a card.
+    /// Always heard. A "Claude is done" card steps aside for it; a card that
+    /// itself blocks Claude stays, and the alert follows once it is answered.
     func handleAlert(_ notice: Notice) {
+        playAttentionSound()
+        if let current = store.current, case .completion = current.kind { isComposing = false }
+        store.parkComposers()
         guard !store.hasPending else { return }
         isCollapsedByUser = !settings.autoExpand
-        playAttentionSound()
     }
 
     /// Claude finished, shown as a passing notice rather than the reply box.
@@ -274,8 +283,9 @@ final class IslandViewModel {
         showsCard ? collapse() : expand()
     }
 
-    func dismissNotice() {
-        store.dismissNotice()
+    /// Dismisses `notice`, or whichever notice is on screen.
+    func dismissNotice(_ notice: Notice? = nil) {
+        store.dismissNotice(notice?.id)
     }
 
     func openTerminal(for session: SessionInfo) {

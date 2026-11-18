@@ -484,12 +484,7 @@ struct DevFigure: View {
             for index in 0..<3 {
                 let phase = (time * 0.45 + Double(index) / 3).truncatingRemainder(dividingBy: 1)
                 let point = CGPoint(x: head.x + 40 + phase * 14, y: head.y - 30 - phase * 24)
-                var snore = context
-                snore.opacity = sin(phase * .pi)
-                snore.draw(
-                    Text("z").font(.system(size: 9 + phase * 6, weight: .heavy, design: .rounded)).foregroundColor(.white),
-                    at: point
-                )
+                context.drawSnore(phase: phase, color: .white, at: point)
             }
         default:
             break
@@ -582,6 +577,16 @@ struct DevFigure: View {
         drawHand(in: context, at: CGPoint(x: -1, y: 1.8), angle: -96, thumb: 1, ink: ink)
     }
 
+    /// The words on the laptop. It tilts a little every frame, so they are outlines (see `Lettering`).
+    private enum ScreenText {
+        static let prompt = Lettering("$ drink", size: 7.5, weight: .bold, design: .monospaced)
+        static let stuck = Lettering("99%", size: 9, weight: .heavy, design: .monospaced)
+        static let notFound = Lettering("404", size: 13, weight: .black, design: .monospaced)
+        static let noWater = Lettering("NO H₂O", size: 5.5, weight: .heavy, design: .monospaced)
+        static let ok = Lettering("200 OK", size: 7, weight: .heavy, design: .monospaced)
+        static let laugh = Lettering("XD", size: 13, weight: .black, design: .rounded)
+    }
+
     /// What's on screen tells you how he's doing.
     private func drawScreen(in context: GraphicsContext, rect: CGRect) {
         var screen = context
@@ -593,15 +598,13 @@ struct DevFigure: View {
             drawCode(in: screen, rect: rect)
         case .excited:
             // Hovered: the command is typed, one keypress from running.
-            screen.draw(Text("$ drink").font(.system(size: 7.5, weight: .bold, design: .monospaced)).foregroundColor(Palette.terminal),
-                        at: CGPoint(x: rect.minX + 3, y: rect.minY + 4), anchor: .topLeading)
+            screen.draw(ScreenText.prompt, color: Palette.terminal, at: CGPoint(x: rect.minX + 3, y: rect.minY + 4), anchor: .topLeading)
             if sin(time * 9) > 0 {
                 screen.fill(Path(CGRect(x: rect.minX + 3.4, y: rect.minY + 14, width: 3.6, height: 6)), with: .color(Palette.terminal))
             }
         case .pleading:
             // Forever 99%.
-            screen.draw(Text("99%").font(.system(size: 9, weight: .heavy, design: .monospaced)).foregroundColor(.white),
-                        at: center + CGPoint(x: 0, y: -5))
+            screen.draw(ScreenText.stuck, color: .white, at: center + CGPoint(x: 0, y: -5))
             let bar = CGRect(x: rect.minX + 5, y: rect.midY + 3, width: rect.width - 10, height: 4.6)
             screen.stroke(Path(roundedRect: bar, cornerRadius: 2.3), with: .color(.white.opacity(0.55)), lineWidth: 0.8)
             let filled = CGRect(x: bar.minX + 1.1, y: bar.minY + 1.1, width: (bar.width - 2.2) * (0.97 + 0.006 * sin(time * 3)), height: bar.height - 2.2)
@@ -617,18 +620,15 @@ struct DevFigure: View {
             for y in stride(from: rect.minY, to: rect.maxY, by: 2) {
                 screen.fill(Path(CGRect(x: rect.minX, y: y, width: rect.width, height: 0.7)), with: .color(.white.opacity(0.05)))
             }
-            screen.draw(Text("404").font(.system(size: 13, weight: .black, design: .monospaced)).foregroundColor(Palette.error),
-                        at: center + CGPoint(x: 0, y: -4))
-            screen.draw(Text("NO H₂O").font(.system(size: 5.5, weight: .heavy, design: .monospaced)).foregroundColor(Palette.error.opacity(0.85)),
-                        at: center + CGPoint(x: 0, y: 8))
+            screen.draw(ScreenText.notFound, color: Palette.error, at: center + CGPoint(x: 0, y: -4))
+            screen.draw(ScreenText.noWater, color: Palette.error.opacity(0.85), at: center + CGPoint(x: 0, y: 8))
         case .delighted:
             var check = Path()
             check.move(to: center + CGPoint(x: -6.5, y: -5))
             check.addLine(to: center + CGPoint(x: -2, y: -0.5))
             check.addLine(to: center + CGPoint(x: 7, y: -10))
             screen.stroke(check, with: .color(Palette.success), style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
-            screen.draw(Text("200 OK").font(.system(size: 7, weight: .heavy, design: .monospaced)).foregroundColor(Palette.success),
-                        at: center + CGPoint(x: 0, y: 8))
+            screen.draw(ScreenText.ok, color: Palette.success, at: center + CGPoint(x: 0, y: 8))
         case .sleepy:
             // Screensaver: a droplet bouncing off the edges.
             func bounce(_ value: Double) -> CGFloat {
@@ -648,10 +648,9 @@ struct DevFigure: View {
                 screen.fill(Path(CGRect(x: x, y: y, width: rect.width, height: height)),
                             with: .color(Palette.glitch[index % Palette.glitch.count].opacity(0.55)))
             }
-            let text = Text("XD").font(.system(size: 13, weight: .black, design: .rounded))
-            screen.draw(text.foregroundColor(Palette.glitch[0]), at: center + CGPoint(x: -1.3, y: 0))
-            screen.draw(text.foregroundColor(Palette.glitch[1]), at: center + CGPoint(x: 1.3, y: 0))
-            screen.draw(text.foregroundColor(.white), at: center)
+            screen.draw(ScreenText.laugh, color: Palette.glitch[0], at: center + CGPoint(x: -1.3, y: 0))
+            screen.draw(ScreenText.laugh, color: Palette.glitch[1], at: center + CGPoint(x: 1.3, y: 0))
+            screen.draw(ScreenText.laugh, color: .white, at: center)
         }
         // A sheen across the glass.
         var sheen = Path()

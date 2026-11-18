@@ -23,6 +23,8 @@ struct NotchWidgetsView: View {
     var body: some View {
         if usage.isEnabled, settings.usageCardShown {
             UsageWidgetView(snapshot: usage.snapshot)
+                // Asks Claude Code again (throttled) each time the panel opens.
+                .onAppear { usage.refreshLimits() }
         }
         if insights.isEnabled, settings.insightsCardShown {
             InsightsWidgetView(monitor: insights, settings: settings, hoveredBar: insightsHoveredBar)
@@ -68,7 +70,8 @@ struct NotchWidgetsView: View {
     }
 }
 
-/// The plan's 5-hour and weekly limits side by side, with when each resets.
+/// The plan's 5-hour and weekly limits side by side, with when each resets,
+/// and any per-model weekly limits on a row beneath.
 struct UsageWidgetView: View {
     let snapshot: UsageSnapshot?
 
@@ -98,6 +101,18 @@ struct UsageWidgetView: View {
                 HStack(alignment: .top, spacing: 16) {
                     UsageGaugeView(gauge: .fiveHour(snapshot, now: now))
                     UsageGaugeView(gauge: .weekly(snapshot, now: now))
+                }
+                // Two to a row, in the same columns as the gauges above.
+                let models = UsageGauge.models(snapshot, now: now)
+                ForEach(Array(stride(from: 0, to: models.count, by: 2)), id: \.self) { first in
+                    HStack(alignment: .top, spacing: 16) {
+                        UsageGaugeView(gauge: models[first])
+                        if models.indices.contains(first + 1) {
+                            UsageGaugeView(gauge: models[first + 1])
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 0)
+                        }
+                    }
                 }
             } else {
                 Text("Appears after Claude Code's next reply. Needs a Pro or Max plan.")

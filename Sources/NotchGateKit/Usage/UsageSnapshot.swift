@@ -5,7 +5,9 @@ import Foundation
 /// them, and only after a session's first reply.
 ///
 /// The hook writes the latest snapshot to `BridgeLocation.usageURL`; the app
-/// reads it from there, so the numbers survive app restarts.
+/// reads it from there, so the numbers survive app restarts. The per-model
+/// weekly limits aren't in the status line: the app asks Claude Code for
+/// those itself and they are never saved.
 public struct UsageSnapshot: Codable, Equatable, Sendable {
     public struct Window: Codable, Equatable, Sendable {
         /// 0–100.
@@ -21,16 +23,42 @@ public struct UsageSnapshot: Codable, Equatable, Sendable {
         public func hasReset(at now: Date) -> Bool { resetsAt <= now }
     }
 
+    /// A weekly limit that counts one model only ("Current week (Fable)" in `/usage`).
+    public struct ModelWindow: Equatable, Sendable {
+        /// The model as the server labels it, e.g. "Fable".
+        public var name: String
+        /// 0–100.
+        public var usedPercentage: Double
+        /// `nil` when the server gives no reset time.
+        public var resetsAt: Date?
+
+        public init(name: String, usedPercentage: Double, resetsAt: Date?) {
+            self.name = name
+            self.usedPercentage = usedPercentage
+            self.resetsAt = resetsAt
+        }
+
+        public func hasReset(at now: Date) -> Bool { resetsAt.map { $0 <= now } ?? false }
+    }
+
     /// The rolling 5-hour session limit.
     public var fiveHour: Window?
     /// The weekly limit.
     public var sevenDay: Window?
+    /// The per-model weekly limits. Not in the status line, so not in the saved file either.
+    public var models: [ModelWindow] = []
     /// When Claude Code last reported these numbers.
     public var updatedAt: Date
 
-    public init(fiveHour: Window?, sevenDay: Window?, updatedAt: Date) {
+    /// `models` is left out, so the relay's file keeps its shape.
+    private enum CodingKeys: String, CodingKey {
+        case fiveHour, sevenDay, updatedAt
+    }
+
+    public init(fiveHour: Window?, sevenDay: Window?, models: [ModelWindow] = [], updatedAt: Date) {
         self.fiveHour = fiveHour
         self.sevenDay = sevenDay
+        self.models = models
         self.updatedAt = updatedAt
     }
 

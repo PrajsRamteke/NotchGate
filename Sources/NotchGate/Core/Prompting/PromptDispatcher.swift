@@ -27,6 +27,7 @@ final class PromptDispatcher {
     /// Presses Return in the session's terminal, for a prompt that was typed but not submitted.
     func pressReturn(into target: PromptTarget) async throws(PromptDeliveryError) {
         guard ProcessInspector.isAlive(target.claudePID) else { throw .sessionEnded }
+        guard ProcessInspector.receivesTyping(target.claudePID) else { throw .notInForeground }
         try await TerminalTyper.pressReturn(into: host(for: target.claudePID))
     }
 
@@ -38,6 +39,8 @@ final class PromptDispatcher {
             hosts[target.claudePID] = nil
             throw .sessionEnded
         }
+        // Suspended with Ctrl+Z, the terminal is the shell's: it would run the prompt as a command.
+        guard ProcessInspector.receivesTyping(target.claudePID) else { throw .notInForeground }
         let host = host(for: target.claudePID)
         do {
             try await TerminalTyper.type(payload, into: host)

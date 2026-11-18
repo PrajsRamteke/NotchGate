@@ -1,5 +1,6 @@
 import Foundation
 import NotchGateKit
+import os
 
 /// One hook process connected over the socket.
 ///
@@ -41,7 +42,12 @@ final class BridgeConnection: DecisionResponder, @unchecked Sendable {
     func send(_ decision: BridgeDecision) {
         queue.async { [self] in
             guard !isFinished, let request, request.expectsReply else { return }
-            try? socket.sendFrame(BridgeReply(id: request.id, decision: decision))
+            do {
+                try socket.sendFrame(BridgeReply(id: request.id, decision: decision))
+            } catch {
+                // The hook never got the answer, so Claude Code asks again in the terminal.
+                Log.bridge.error("Reply to \(request.event.rawValue, privacy: .public) was not delivered: \(String(describing: error), privacy: .public)")
+            }
             finish(notify: false)
         }
     }

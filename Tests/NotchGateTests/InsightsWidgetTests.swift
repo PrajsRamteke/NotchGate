@@ -88,6 +88,34 @@ struct InsightsWidgetTests {
         #expect(ModelPricing.cost(of: TokenUsage(output: 10), model: "some-local-model") == nil)
     }
 
+    @Test func pricesFable52AndSonnet55AtTheirOwnRates() throws {
+        let usage = TokenUsage(input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000)
+        // Fable 5.2 and Mythos 5.2: $8 in, $40 out, $0.20 cache read; not the 5 and 5.1 prices.
+        for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
+            let cost = try #require(ModelPricing.cost(of: usage, model: model))
+            #expect(abs(cost - 48.20) < 0.000_001)
+        }
+        #expect(ModelPricing.rates(for: "claude-fable-5-1")?.input == 10)
+        #expect(ModelPricing.rates(for: "claude-fable-5")?.cacheRead == 1)
+        #expect(ModelPricing.rates(for: "claude-mythos-5-1")?.output == 50)
+        // Sonnet 5.5 kept Sonnet 5's token prices and halved the cache read.
+        #expect(ModelPricing.rates(for: "claude-sonnet-5-5") == ModelPricing.Rates(input: 2, output: 10, cacheRead: 0.10))
+        #expect(ModelPricing.rates(for: "claude-sonnet-5")?.cacheRead == 0.20)
+    }
+
+    @Test func fastModeDoublesOnlyTheModelsThatHaveIt() throws {
+        let usage = TokenUsage(input: 1_000_000, output: 1_000_000)
+        for model in ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-fable-5-2", "claude-mythos-5-2"] {
+            let standard = try #require(ModelPricing.cost(of: usage, model: model))
+            #expect(ModelPricing.cost(of: usage, model: model, isFast: true) == standard * 2, "\(model)")
+        }
+        #expect(ModelPricing.cost(of: usage, model: "claude-fable-5-2", isFast: true) == 96)
+        for model in ["claude-opus-4-7", "claude-fable-5-1", "claude-mythos-5-1", "claude-sonnet-5-5", "claude-haiku-4-5"] {
+            let standard = try #require(ModelPricing.cost(of: usage, model: model))
+            #expect(ModelPricing.cost(of: usage, model: model, isFast: true) == standard, "\(model)")
+        }
+    }
+
     @Test func haikuCostsMoreForLongPrompts() {
         let short = TokenUsage(input: 50_000)
         let long = TokenUsage(input: 150_000)
@@ -129,6 +157,33 @@ struct InsightsWidgetTests {
         #expect(file.sessionID == "s1")
     }
 
+    @Test func interruptionsAreNotPromptsAndPromptsWithImagesAre() throws {
+        let projects = try Projects()
+        // A pasted image sits inline as base64, far past the line limit for prompts.
+        let image = String(repeating: "iVBORw0KGgo", count: TranscriptUsage.maxPromptLineBytes / 4)
+        func typed(_ content: [[String: Any]], at date: Date) -> String {
+            json(["type": "user", "timestamp": stamp(date), "uuid": UUID().uuidString,
+                  "message": ["role": "user", "content": content]])
+        }
+        let picture: [String: Any] = ["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": image]]
+        let withImage = typed([picture, ["type": "text", "text": "what does \"data\":\"x\" in this screenshot mean?"]],
+                              at: now.addingTimeInterval(-500))
+        #expect(withImage.utf8.count > TranscriptUsage.maxPromptLineBytes)
+        try projects.write("-shop/s1.jsonl", lines: [
+            prompt("Fix the cart total", at: now.addingTimeInterval(-600)),
+            typed([["type": "text", "text": "[Request interrupted by user]"]], at: now.addingTimeInterval(-590)),
+            typed([["type": "text", "text": "[Request interrupted by user for tool use]"]], at: now.addingTimeInterval(-580)),
+            withImage,
+            // Tool output with a screenshot in it is still not a prompt, and neither is a huge paste of text.
+            json(["type": "user", "timestamp": stamp(now.addingTimeInterval(-400)), "uuid": UUID().uuidString,
+                  "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "tu_1", "content": [picture]]]]]),
+            prompt(String(repeating: "log line ", count: TranscriptUsage.maxPromptLineBytes / 4), at: now.addingTimeInterval(-300)),
+        ], modified: now)
+
+        let file = try #require(try files(in: projects).values.first)
+        #expect(file.prompts.map(\.time) == [now.addingTimeInterval(-600), now.addingTimeInterval(-500)])
+    }
+
     @Test func readsOnlyNewLinesAfterTheFirstScan() throws {
         let projects = try Projects()
         let first = reply(id: "a", at: now.addingTimeInterval(-300))
@@ -150,6 +205,62 @@ struct InsightsWidgetTests {
         try projects.write("-shop/s1.jsonl", lines: [first, reply(id: "b", at: now.addingTimeInterval(-100)), reply(id: "c", at: now)],
                            modified: now)
         #expect(session(try files(in: projects, cache: next))?.replies.count == 3)
+    }
+
+    /// Reads `url` from scratch, `chunkBytes` at a time.
+    private func read(_ url: URL, chunkBytes: Int, previous: TranscriptUsage? = nil) throws -> TranscriptUsage {
+        let size = try #require(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        return TranscriptUsage.read(url, size: UInt64(size), modified: now, previous: previous,
+                                    sessionID: "s1", isSubagent: false, chunkBytes: chunkBytes)
+    }
+
+    @Test(arguments: [1, 7, 64, 300, 4096])
+    func readingInChunksFindsTheSameLinesWhereverTheChunksEnd(chunkBytes: Int) throws {
+        let projects = try Projects()
+        // Lines of very different lengths, so chunks end mid-line, on a line break and inside a long line.
+        let long: [[String: Any]] = [["type": "text", "text": String(repeating: "word ", count: 2_000)]]
+        let edit: [[String: Any]] = [["type": "tool_use", "name": "Edit", "input": ["file_path": "/shop/cart.swift"]]]
+        let lines = [
+            prompt("Fix the cart total", at: now.addingTimeInterval(-600)),
+            reply(id: "a", at: now.addingTimeInterval(-590), content: long),
+            "",
+            toolResult(at: now.addingTimeInterval(-580)),
+            reply(id: "b", at: now.addingTimeInterval(-570), content: edit),
+            prompt("And the tax", at: now.addingTimeInterval(-560)),
+            reply(id: "c", at: now.addingTimeInterval(-550)),
+        ]
+        let url = try projects.write("-shop/s1.jsonl", lines: lines, modified: now)
+        #expect(lines[1].utf8.count > 4096) // longer than every chunk size tried
+
+        let whole = try read(url, chunkBytes: 1 << 20)
+        let chunked = try read(url, chunkBytes: chunkBytes)
+        #expect(whole.replies.map(\.key) == ["msg_a:req_a", "msg_b:req_b", "msg_c:req_c"])
+        #expect(whole.prompts.count == 2)
+        #expect(chunked.replies == whole.replies)
+        #expect(chunked.prompts == whole.prompts)
+        #expect(chunked.edits == whole.edits)
+        #expect(chunked.readOffset == whole.readOffset)
+        #expect(chunked.readOffset == UInt64(lines.joined(separator: "\n").utf8.count + 1))
+    }
+
+    @Test(arguments: [5, 64, 1 << 20])
+    func aLastLineWithoutItsNewlineWaitsForTheNextRead(chunkBytes: Int) throws {
+        let projects = try Projects()
+        let first = reply(id: "a", at: now.addingTimeInterval(-300))
+        let second = reply(id: "b", at: now.addingTimeInterval(-200))
+        // The second reply is whole, but its newline hasn't been written.
+        let url = try projects.write("-shop/s1.jsonl", lines: [first, second], newlineAtEnd: false, modified: now)
+        let partial = try read(url, chunkBytes: chunkBytes)
+        #expect(partial.replies.map(\.key) == ["msg_a:req_a"])
+        #expect(partial.readOffset == UInt64(first.utf8.count + 1))
+
+        try projects.write("-shop/s1.jsonl", lines: [first, second], modified: now)
+        let finished = try read(url, chunkBytes: chunkBytes, previous: partial)
+        #expect(finished.replies.map(\.key) == ["msg_a:req_a", "msg_b:req_b"])
+
+        // Cut short since it was read: starts again from the top.
+        try projects.write("-shop/s1.jsonl", lines: [second], modified: now)
+        #expect(try read(url, chunkBytes: chunkBytes, previous: finished).replies.map(\.key) == ["msg_b:req_b"])
     }
 
     @Test func findsSubagentsUnderTheirSessionAndSkipsOldFiles() throws {

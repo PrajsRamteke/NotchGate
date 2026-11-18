@@ -13,7 +13,7 @@ struct ExpandedIslandView: View {
             if let request = model.store.current, !model.isRequestMinimized, !model.isAcceptingDrop {
                 RequestHeaderView(
                     request: request,
-                    pendingCount: model.store.pendingCount,
+                    pendingCount: model.store.waitingCount,
                     onOpenTerminal: { model.openTerminal(for: request.session) },
                     onCollapse: model.collapse
                 )
@@ -28,9 +28,9 @@ struct ExpandedIslandView: View {
                     notice: notice,
                     onOpenTerminal: {
                         model.openTerminal(for: notice.session)
-                        model.dismissNotice()
+                        model.dismissNotice(notice)
                     },
-                    onDismiss: model.dismissNotice
+                    onDismiss: { model.dismissNotice(notice) }
                 )
             } else {
                 ActivityPanelView(model: model, openComposer: model.initialComposerSession)

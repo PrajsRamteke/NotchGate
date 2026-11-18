@@ -61,6 +61,7 @@ enum SnapshotRenderer {
             model.usage.showPreview(UsageSnapshot(
                 fiveHour: .init(usedPercentage: 23.5, resetsAt: now.addingTimeInterval(2 * 3600 + 14 * 60)),
                 sevenDay: .init(usedPercentage: 81.2, resetsAt: now.addingTimeInterval(3 * 86_400)),
+                models: [.init(name: "Fable", usedPercentage: 46.8, resetsAt: now.addingTimeInterval(3 * 86_400))],
                 updatedAt: now.addingTimeInterval(-3 * 60)
             ))
             model.session.showPreview([

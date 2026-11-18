@@ -58,6 +58,39 @@ struct FeatureModelTests {
         #expect(!form.isValid)
     }
 
+    private func numberForm(_ kind: ElicitationField.Kind, default value: JSONValue?) -> ElicitationFormModel {
+        ElicitationFormModel(prompt: ElicitationPrompt(
+            server: "srv", message: "", url: nil,
+            fields: [ElicitationField(id: "n", title: "N", detail: nil, kind: kind, isRequired: true, defaultValue: value)]
+        ))
+    }
+
+    @Test func integerDefaultOutsideIntRangeDoesNotCrash() {
+        // 1e19 is past Int.max; an MCP server is free to send it.
+        for huge in [1e19, -1e19, .greatestFiniteMagnitude] {
+            let form = numberForm(.integer, default: .number(huge))
+            #expect(form.text["n"] == "")
+            #expect(!form.isValid)
+        }
+        #expect(numberForm(.integer, default: .number(-7)).content == .object(["n": .number(-7)]))
+        #expect(numberForm(.integer, default: .number(2.9)).text["n"] == "2")
+    }
+
+    @Test func nonFiniteNumbersAreInvalidInput() throws {
+        let form = numberForm(.number, default: .number(1.5))
+        #expect(form.content == .object(["n": .number(1.5)]))
+        // Double("nan") succeeds, but JSON can't carry it: the reply would never be sent.
+        for raw in ["nan", "NaN", "inf", "-inf", "infinity", "1e999"] {
+            form.text["n"] = raw
+            #expect(!form.isValid, "\(raw)")
+            #expect(form.content == .object([:]), "\(raw)")
+            _ = try JSONEncoder.bridge.encode(BridgeDecision.elicitation(action: .accept, content: form.content))
+        }
+        form.text["n"] = "-2.5e3"
+        #expect(form.isValid)
+        #expect(form.content == .object(["n": .number(-2500)]))
+    }
+
     @Test func mcpToolNamesSplitOnDoubleUnderscore() {
         let descriptor = ToolDescriptor.describe(ToolPermission(
             toolName: "mcp__claude_ai_Gmail__send_message", input: .object([:]), suggestions: []

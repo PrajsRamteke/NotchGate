@@ -56,6 +56,70 @@ struct WaterReminderTests {
         #expect(water.state == .asking)
     }
 
+    @Test func anIgnoredReminderSlowsDownAfterALongWait() {
+        let (water, world, _) = make()
+        water.remind()
+        world.now += WaterReminder.longWait - 1
+        water.tick()
+        #expect(!water.hasWaitedLong)
+
+        world.now += 1
+        water.tick()
+        #expect(water.hasWaitedLong)
+
+        // The next reminder starts lively again.
+        water.skip()
+        water.remind()
+        #expect(!water.hasWaitedLong)
+    }
+
+    @Test func theBotIsLivelyAgainWhenTheUserReturns() {
+        let (water, world, _) = make()
+        water.remind()
+        world.idle = 3600
+        world.now += 3600
+        water.tick()
+        #expect(water.isUserAway)
+        #expect(water.hasWaitedLong)
+
+        world.idle = 1
+        water.tick()
+        #expect(!water.isUserAway)
+        #expect(!water.hasWaitedLong)
+
+        world.now += WaterReminder.longWait
+        water.tick()
+        #expect(water.hasWaitedLong)
+    }
+
+    @Test func theStageOnlyRedrawsAtFullRateWhileItIsWatched() {
+        func interval(_ state: WaterReminder.State = .asking, hovered: Bool = false, away: Bool = false, long: Bool = false) -> TimeInterval? {
+            WaterBotView.frameInterval(state: state, isHovered: hovered, isUserAway: away, hasWaitedLong: long)
+        }
+        let full = 1.0 / 60
+        #expect(interval() == full)
+        // Nobody at the Mac: no redraws at all, however long the reminder hangs there.
+        #expect(interval(away: true) == nil)
+        #expect(interval(away: true, long: true) == nil)
+        // Ignored for a long time: a fraction of the rate.
+        #expect((interval(long: true) ?? 0) >= 5 * full)
+        // Watched or mid-animation: exactly as before.
+        #expect(interval(hovered: true, away: true, long: true) == full)
+        #expect(interval(.drinking, away: true, long: true) == full)
+        #expect(interval(.snoozing, long: true) == full)
+    }
+
+    /// The sleepy z's and the dev's screen are outlines, so no font is rasterized (and
+    /// cached for good) per frame. An empty outline would blank them without any error.
+    @Test func letteringIsAnOutlineInsideItsBox() {
+        let snore = Lettering.snore
+        #expect(!snore.path.isEmpty)
+        #expect(CGRect(origin: .zero, size: snore.size).insetBy(dx: -1, dy: -1).contains(snore.path.boundingRect))
+
+        let word = Lettering("NO H₂O", size: 5.5, weight: .heavy, design: .monospaced)
+        #expect(word.path.boundingRect.width > 3 * Lettering("N", size: 5.5, weight: .heavy, design: .monospaced).path.boundingRect.width)
+    }
+
     @Test func drinkingCountsAGlassAndRestartsTheCountdown() {
         let (water, world, defaults) = make()
         water.remind()

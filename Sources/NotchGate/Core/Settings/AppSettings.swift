@@ -153,7 +153,7 @@ final class AppSettings {
 
     // MARK: Widgets (glanceable info in the hover panel)
 
-    /// Plan limits (5-hour and weekly) in the notch (see `UsageMonitor`).
+    /// Plan limits (5-hour, weekly and per-model weekly) in the notch (see `UsageMonitor`).
     var usageWidget: Bool { didSet { defaults.set(usageWidget, forKey: Key.usageWidget) } }
 
     /// Whether the usage card is open in the hover panel. Toggled from the

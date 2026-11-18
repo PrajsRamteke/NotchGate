@@ -69,6 +69,32 @@ struct ActivityReducerTests {
         #expect(session.progress?.completed == 1)
     }
 
+    @Test func idleNoticeEndsATurnThatNeverStopped() throws {
+        let idle: [String: JSONValue] = ["notification_type": .string("idle_prompt")]
+        // Esc mid-turn: Claude Code sends no Stop.
+        let interrupted = try #require(run([
+            event(.userPromptSubmit), event(.preToolUse, ["tool_name": .string("Bash")]), event(.notification, idle),
+        ]))
+        #expect(interrupted.phase == .idle)
+        #expect(interrupted.canDismiss)
+        #expect(interrupted.turnEndedAt != nil)
+        // "No" to a permission prompt, answered in the terminal.
+        let refused = run([event(.permissionRequest, ["tool_name": .string("Bash")]), event(.notification, idle)])
+        #expect(refused?.phase == .idle)
+    }
+
+    @Test func otherNoticesLeaveTheTurnAlone() throws {
+        let working = run([event(.userPromptSubmit), event(.notification, ["notification_type": .string("permission_prompt")])])
+        #expect(working?.phase == .thinking)
+        // A finished turn keeps its summary when the idle notice arrives a minute later.
+        let finished = try #require(run([
+            event(.userPromptSubmit), event(.stop, ["last_assistant_message": .string("Fixed")]),
+            event(.notification, ["notification_type": .string("idle_prompt")]),
+        ]))
+        #expect(finished.phase == .finished)
+        #expect(finished.lastMessage == "Fixed")
+    }
+
     @Test func sessionEndRemovesSession() {
         #expect(run([event(.userPromptSubmit), event(.sessionEnd)]) == nil)
     }
@@ -92,4 +118,105 @@ struct ActivityReducerTests {
         let plan = JSONValue.object(["tool_name": .string("ExitPlanMode"), "tool_input": .object(["plan": .string(huge)])])
         #expect(HookPolicy.sanitize(event: .preToolUse, payload: plan) == plan)
     }
+}
+
+@MainActor
+@Suite("Interrupted turns")
+struct InterruptedTurnTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    /// Long enough after the last event for the transcript to be looked at.
+    private var later: Date { now.addingTimeInterval(60) }
+
+    private func event(_ event: HookEvent, _ fields: [String: JSONValue] = [:]) -> BridgeRequest {
+        var payload = fields
+        payload["session_id"] = .string("s1")
+        payload["cwd"] = .string("/tmp/shop")
+        payload["transcript_path"] = .string("/tmp/shop/missing-\(UUID().uuidString).jsonl")
+        return BridgeRequest(event: event, payload: .object(payload), origin: ProcessOrigin(claudePID: 0))
+    }
+
+    /// A tracker whose transcripts all say the turn was interrupted at `interruptedAt`.
+    private func tracker(interruptedAt: Date?, looks: Looks = Looks()) -> ActivityTracker {
+        ActivityTracker(fileExists: { _ in false }, captureWorkingTree: { _ in nil }, interruptedAt: { _ in
+            await looks.count()
+            return interruptedAt
+        })
+    }
+
+    @Test func aTranscriptThatEndsInterruptedEndsTheTurn() async {
+        let interruptedAt = now.addingTimeInterval(30)
+        let tracker = tracker(interruptedAt: interruptedAt)
+        tracker.ingest(event(.userPromptSubmit), now: now)
+        tracker.ingest(event(.preToolUse, ["tool_name": .string("Bash")]), now: now)
+        #expect(tracker.workingCount == 1)
+
+        await tracker.endInterruptedTurns(now: later)
+        #expect(tracker.sessions["s1"]?.phase == .idle)
+        #expect(tracker.sessions["s1"]?.turnEndedAt == interruptedAt)
+        #expect(tracker.workingCount == 0)
+    }
+
+    @Test func aTurnThatWasNotInterruptedKeepsGoing() async {
+        let tracker = tracker(interruptedAt: nil)
+        tracker.ingest(event(.userPromptSubmit), now: now)
+        await tracker.endInterruptedTurns(now: later)
+        #expect(tracker.sessions["s1"]?.phase == .thinking)
+    }
+
+    @Test func anInterruptionFromBeforeThisTurnIsNotThisTurns() async {
+        // The last turn was interrupted; the new prompt isn't in the transcript yet.
+        let tracker = tracker(interruptedAt: now.addingTimeInterval(-30))
+        tracker.ingest(event(.userPromptSubmit), now: now)
+        await tracker.endInterruptedTurns(now: later)
+        #expect(tracker.sessions["s1"]?.phase == .thinking)
+    }
+
+    @Test func aSessionStillSendingEventsIsNotLookedAt() async {
+        let looks = Looks()
+        let tracker = tracker(interruptedAt: now, looks: looks)
+        tracker.ingest(event(.userPromptSubmit), now: now)
+        await tracker.endInterruptedTurns(now: now.addingTimeInterval(0.5))
+        #expect(await looks.taken == 0)
+        // Nor is one that isn't mid-turn.
+        tracker.ingest(event(.stop), now: now)
+        await tracker.endInterruptedTurns(now: later)
+        #expect(await looks.taken == 0)
+        #expect(tracker.sessions["s1"]?.phase == .finished)
+    }
+
+    @Test func aSessionWithACardStillUpNeverReadsAsIdle() async {
+        let tracker = tracker(interruptedAt: now.addingTimeInterval(30))
+        var cardIsUp = true
+        tracker.hasPendingRequest = { _ in cardIsUp }
+        tracker.ingest(event(.permissionRequest, ["tool_name": .string("Bash")]), now: now)
+
+        tracker.ingest(event(.notification, ["notification_type": .string("idle_prompt")]), now: now)
+        await tracker.endInterruptedTurns(now: later)
+        #expect(tracker.sessions["s1"]?.canDismiss == false)
+
+        // Once the card is gone, the transcript is believed.
+        cardIsUp = false
+        await tracker.endInterruptedTurns(now: later)
+        #expect(tracker.sessions["s1"]?.phase == .idle)
+    }
+
+    @Test func theNotchsOwnCardsCountAsPending() {
+        let store = RequestStore()
+        let tracker = tracker(interruptedAt: nil)
+        _ = ComposerController(store: store, activity: tracker)
+        #expect(!tracker.hasPendingRequest("s1"))
+        store.enqueue(ClaudeRequest(
+            id: UUID(), event: .permissionRequest,
+            session: SessionInfo(id: "s1", cwd: "/tmp", claudePID: 0),
+            kind: .permission(ToolPermission(toolName: "Bash", input: .object([:]), suggestions: []))
+        ), responder: DemoResponder())
+        #expect(tracker.hasPendingRequest("s1"))
+        #expect(!tracker.hasPendingRequest("s2"))
+    }
+}
+
+private actor Looks {
+    private(set) var taken = 0
+
+    func count() { taken += 1 }
 }

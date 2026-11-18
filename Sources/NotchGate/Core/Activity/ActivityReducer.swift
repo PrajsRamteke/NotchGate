@@ -90,9 +90,21 @@ enum ActivityReducer {
             session.lastMessage = payload["last_assistant_message"]?.stringValue
             session.turnEndedAt = now
 
+        case .notification where isIdleNotice(event, payload) && !session.canDismiss:
+            // An interrupted turn (Esc, or "No" to a permission prompt) ends
+            // without a `Stop`. Claude Code only sends this while it's at its
+            // prompt with no dialog up, so the turn is over.
+            session.endInterruptedTurn(at: now)
+
         default:
             break
         }
+    }
+
+    /// Claude Code's "waiting for your input" notice, sent once it has sat
+    /// idle at its prompt for a minute.
+    static func isIdleNotice(_ event: HookEvent, _ payload: JSONValue) -> Bool {
+        event == .notification && payload["notification_type"]?.stringValue == "idle_prompt"
     }
 
     /// File tools report what they did in `file_change` (see `HookPolicy`); an

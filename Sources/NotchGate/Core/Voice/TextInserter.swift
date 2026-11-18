@@ -27,29 +27,31 @@ enum TextInserter {
 
     /// How long the target app gets to read the clipboard before it's restored.
     static let restoreDelay: Duration = .milliseconds(600)
-    /// Tells clipboard managers to skip NotchGate's short-lived entry.
-    private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    /// Marks the ⌘V NotchGate presses ("NGVP"), so its own key monitor can tell it from the user's keys.
+    private static let pasteMark: Int64 = 0x4E47_5650
+    private static let clipboard = ClipboardLoan(pasteboard: .general, restoreDelay: restoreDelay)
 
-    static func insert(_ text: String) async -> Outcome {
-        let pasteboard = NSPasteboard.general
+    /// Returns once the app the last dictation was pasted into has had its `restoreDelay`
+    /// with the clipboard, so the next one can go on it: straight away, unless the two
+    /// are that close together.
+    static func waitForLastPaste() async {
+        await clipboard.waitUntilRead()
+    }
+
+    /// Returns as soon as ⌘V is pressed, so the next dictation can start; the clipboard
+    /// gets its old contents back `restoreDelay` later.
+    static func insert(_ text: String) -> Outcome {
         let focus = AXIsProcessTrusted() ? FocusedElement.current() : .other
         let plan = plan(trusted: AXIsProcessTrusted(), focus: focus, secureInput: IsSecureEventInputEnabled())
         Log.voice.notice("Inserting: \(String(describing: plan), privacy: .public), focus \(String(describing: focus), privacy: .public)")
 
         switch plan {
         case .copy(let reason):
-            put(text, on: pasteboard, transient: false)
+            clipboard.put(text, restoring: false)
             return .copied(reason)
         case .paste(let restoreClipboard):
-            let saved = snapshot(of: pasteboard)
-            put(text, on: pasteboard, transient: restoreClipboard)
-            let ours = pasteboard.changeCount
+            clipboard.put(text, restoring: restoreClipboard)
             pressPaste()
-            try? await Task.sleep(for: restoreDelay)
-            // Never undo something copied in the meantime.
-            if restoreClipboard, pasteboard.changeCount == ours {
-                restore(saved, to: pasteboard)
-            }
             return .pasted
         }
     }
@@ -67,38 +69,101 @@ enum TextInserter {
         return .paste(restoreClipboard: focus == .text)
     }
 
-    // MARK: Clipboard
+    // MARK: ⌘V
 
-    private static func put(_ text: String, on pasteboard: NSPasteboard, transient: Bool) {
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        if transient { pasteboard.setData(Data(), forType: transientType) }
+    private static func pressPaste() {
+        for isDown in [true, false] {
+            pasteKey(isDown: isDown)?.post(tap: .cghidEventTap)
+        }
     }
 
-    private static func snapshot(of pasteboard: NSPasteboard) -> [NSPasteboardItem] {
+    /// One half of the ⌘V NotchGate presses, carrying its mark.
+    static func pasteKey(isDown: Bool) -> CGEvent? {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let key = CGKeyCode(KeyboardLayout.keyCode(producing: "v") ?? UInt16(kVK_ANSI_V))
+        let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown)
+        event?.flags = .maskCommand
+        event?.setIntegerValueField(.eventSourceUserData, value: pasteMark)
+        return event
+    }
+
+    /// Whether a key event is NotchGate's own ⌘V rather than a key the user pressed. Key
+    /// monitors see it like any other key (the mark survives the trip through macOS).
+    static func isOwnPaste(_ event: NSEvent) -> Bool {
+        event.cgEvent?.getIntegerValueField(.eventSourceUserData) == pasteMark
+    }
+}
+
+/// The clipboard, lent to a dictation for a moment: the text goes on it, the target app
+/// reads it, and what the user had there comes back.
+///
+/// Dictations can follow each other faster than that. What the user had is then kept from
+/// the first one until it's back, so a second paste never saves the first one's text as
+/// "the user's clipboard".
+@MainActor
+final class ClipboardLoan {
+    /// Tells clipboard managers to skip NotchGate's short-lived entry.
+    private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    private let pasteboard: NSPasteboard
+    private let restoreDelay: Duration
+    /// What the user had on the clipboard, still to be put back, and the change count of
+    /// the dictation that took its place.
+    private var owed: (items: [NSPasteboardItem], ours: Int)?
+    private var restoreTask: Task<Void, Never>?
+    /// When the last text went on: whoever it was pasted into gets `restoreDelay` to read it.
+    private var lastPut: ContinuousClock.Instant?
+
+    init(pasteboard: NSPasteboard, restoreDelay: Duration) {
+        self.pasteboard = pasteboard
+        self.restoreDelay = restoreDelay
+    }
+
+    /// Puts `text` on the clipboard. With `restoring`, what was there before comes back
+    /// once the target app has had `restoreDelay` to read it.
+    func put(_ text: String, restoring: Bool) {
+        restoreTask?.cancel()
+        // The last dictation is still there: what the user had is what was saved then.
+        let saved = owed.flatMap { $0.ours == pasteboard.changeCount ? $0.items : nil } ?? snapshot()
+        owed = nil
+
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        lastPut = .now
+        guard restoring else { return }
+        pasteboard.setData(Data(), forType: Self.transientType)
+        owed = (saved, pasteboard.changeCount)
+        restoreTask = Task { [weak self, restoreDelay] in
+            try? await Task.sleep(for: restoreDelay)
+            guard !Task.isCancelled else { return }
+            self?.restore()
+        }
+    }
+
+    /// Returns once the last text has been on the clipboard for `restoreDelay`, long enough
+    /// to have been read: until then the next one would be pasted in its place.
+    func waitUntilRead() async {
+        guard let lastPut else { return }
+        let remaining = restoreDelay - (ContinuousClock.now - lastPut)
+        if remaining > .zero { try? await Task.sleep(for: remaining) }
+    }
+
+    private func restore() {
+        guard let owed else { return }
+        self.owed = nil
+        // Never undo something copied in the meantime.
+        guard pasteboard.changeCount == owed.ours else { return }
+        pasteboard.clearContents()
+        if !owed.items.isEmpty { pasteboard.writeObjects(owed.items) }
+    }
+
+    private func snapshot() -> [NSPasteboardItem] {
         (pasteboard.pasteboardItems ?? []).map { item in
             let copy = NSPasteboardItem()
             for type in item.types {
                 if let data = item.data(forType: type) { copy.setData(data, forType: type) }
             }
             return copy
-        }
-    }
-
-    private static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        if !items.isEmpty { pasteboard.writeObjects(items) }
-    }
-
-    // MARK: ⌘V
-
-    private static func pressPaste() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let key = CGKeyCode(KeyboardLayout.keyCode(producing: "v") ?? UInt16(kVK_ANSI_V))
-        for isDown in [true, false] {
-            let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown)
-            event?.flags = .maskCommand
-            event?.post(tap: .cghidEventTap)
         }
     }
 }

@@ -54,6 +54,13 @@ struct SessionActivity: Identifiable, Equatable, Sendable {
     var progress: TaskProgress? {
         tasks.isEmpty ? nil : TaskProgress(tasks: tasks)
     }
+
+    /// Back to waiting for a prompt after a turn that was cut short, which
+    /// no `Stop` hook reports.
+    mutating func endInterruptedTurn(at date: Date) {
+        phase = .idle
+        turnEndedAt = date
+    }
 }
 
 /// One tool call shown as the session's current step.

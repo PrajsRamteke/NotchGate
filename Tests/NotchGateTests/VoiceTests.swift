@@ -114,6 +114,53 @@ struct HoldDetectorTests {
     }
 }
 
+@Suite("Notch Voice key monitor")
+@MainActor
+struct VoiceKeyMonitorTests {
+    /// Right ⌥ going down, as the monitors deliver it.
+    private func rightOptionDown() throws -> NSEvent {
+        let down = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: true))
+        down.type = .flagsChanged
+        down.flags = CGEventFlags(rawValue: UInt64(NSEvent.ModifierFlags.option.rawValue | 0x40))
+        let event = try #require(NSEvent(cgEvent: down))
+        try #require(ModifierKey.held(in: event.modifierFlags.rawValue) == [.rightOption])
+        return event
+    }
+
+    /// Whether listening began: the arm delay is 180 ms, so a few times that is "never".
+    private func began(_ heard: Heard, within polls: Int) async throws -> Bool {
+        for _ in 0..<polls where heard.events.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        return heard.events == [.begin]
+    }
+
+    /// The last dictation is typed while the key is already down for the next one.
+    @Test func aHoldStillArmingSurvivesNotchGatesOwnPaste() async throws {
+        let heard = Heard()
+        let monitor = VoiceKeyMonitor(shortcut: .default) { heard.events.append($0) }
+        monitor.handle(try rightOptionDown())
+        let paste = try #require(TextInserter.pasteKey(isDown: true))
+        #expect(paste.flags.contains(.maskCommand))
+        monitor.handle(try #require(NSEvent(cgEvent: paste)))
+        #expect(try await began(heard, within: 60))
+    }
+
+    @Test func aKeyTheUserPressesStillMakesItAShortcut() async throws {
+        let heard = Heard()
+        let monitor = VoiceKeyMonitor(shortcut: .default) { heard.events.append($0) }
+        monitor.handle(try rightOptionDown())
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
+        let typed = try #require(NSEvent(cgEvent: key))
+        #expect(!TextInserter.isOwnPaste(typed))
+        monitor.handle(typed)
+        #expect(try await !began(heard, within: 12))
+    }
+
+    @MainActor
+    private final class Heard {
+        var events: [VoiceKeyMonitor.Event] = []
+    }
+}
+
 @Suite("Notch Voice settings")
 @MainActor
 struct VoiceSettingsTests {
@@ -159,6 +206,85 @@ struct VoiceSettingsTests {
     }
 }
 
+@Suite("Notch Voice dictation")
+@MainActor
+struct VoiceDictationTests {
+    private func makeVoice() -> VoiceDictation {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(UUID())", isDirectory: true)
+        let settings = AppSettings(defaults: UserDefaults(suiteName: "voice-\(UUID())") ?? .standard)
+        return VoiceDictation(settings: settings, models: SpeechModelStore(folder: folder))
+    }
+
+    /// Work that carries on whatever happens to the task waiting for it, as the recognizers' does.
+    private static func stall(_ time: Duration) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Int(time.components.seconds * 1000))) {
+                continuation.resume()
+            }
+        }
+    }
+
+    @Test func aStalledRecognizerTimesOutWithoutBeingWaitedFor() async {
+        let clock = ContinuousClock()
+        let start = clock.now
+        await #expect(throws: VoiceError.timedOut) {
+            try await VoiceDictation.withTimeout(.milliseconds(100)) {
+                await Self.stall(.seconds(4))
+                return "too late"
+            }
+        }
+        #expect(clock.now - start < .seconds(2))
+    }
+
+    @Test func aRecognizerThatFinishesInTimeIsHeard() async throws {
+        #expect(try await VoiceDictation.withTimeout(.seconds(30)) { "in time" } == "in time")
+        await #expect(throws: VoiceError.notReady) {
+            try await VoiceDictation.withTimeout(.seconds(30)) { () async throws -> String in throw VoiceError.notReady }
+        }
+    }
+
+    @Test func givingUpTheWaitLeavesAStalledRecognizerBehind() async {
+        let clock = ContinuousClock()
+        let waiting = Task {
+            try await VoiceDictation.withTimeout(.seconds(30)) {
+                await Self.stall(.seconds(4))
+                return "too late"
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+        let start = clock.now
+        waiting.cancel()
+        let result = await waiting.result
+        #expect(clock.now - start < .seconds(2))
+        #expect(throws: CancellationError.self) { try result.get() }
+    }
+
+    /// The settings preview's pretend transcription, or a real one that stalled.
+    @Test func switchingOffMidTranscriptionReturnsToIdle() {
+        let voice = makeVoice()
+        voice.showPreview(.transcribing)
+        voice.setEnabled(false)
+        #expect(voice.phase == .idle)
+    }
+
+    @Test func switchingOffUnpausesTheShortcut() {
+        let voice = makeVoice()
+        voice.isRecordingShortcut = true
+        voice.setEnabled(false)
+        #expect(!voice.isRecordingShortcut)
+    }
+
+    @Test func anAbandonedShortcutRecordingReportsBack() {
+        let recorder = ShortcutRecorder()
+        var finished: [VoiceShortcut?] = []
+        recorder.begin { finished.append($0) }
+        #expect(recorder.isRecording)
+        recorder.cancel()
+        #expect(!recorder.isRecording)
+        #expect(finished == [nil])
+    }
+}
+
 @Suite("Notch Voice typing")
 @MainActor
 struct TextInserterPlanTests {
@@ -181,6 +307,95 @@ struct TextInserterPlanTests {
 
     @Test func withoutAccessibilityTheWordsAreCopied() {
         #expect(TextInserter.plan(trusted: false, focus: .text, secureInput: false) == .copy(.accessibilityOff))
+    }
+
+    /// A clipboard of the test's own, holding `text`.
+    private func makeClipboard(holding text: String) -> NSPasteboard {
+        let pasteboard = NSPasteboard.withUniqueName()
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return pasteboard
+    }
+
+    private func settles(_ pasteboard: NSPasteboard, on text: String) async throws -> Bool {
+        for _ in 0..<40 where pasteboard.string(forType: .string) != text { try await Task.sleep(for: .milliseconds(50)) }
+        return pasteboard.string(forType: .string) == text
+    }
+
+    @Test func theClipboardComesBackAfterAPaste() async throws {
+        let pasteboard = makeClipboard(holding: "the user's own")
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = ClipboardLoan(pasteboard: pasteboard, restoreDelay: .milliseconds(100))
+        clipboard.put("a dictation", restoring: true)
+        // Straight away, for ⌘V to read: nothing waits for the clipboard to come back.
+        #expect(pasteboard.string(forType: .string) == "a dictation")
+        #expect(try await settles(pasteboard, on: "the user's own"))
+    }
+
+    @Test func aSecondPasteBeforeTheClipboardIsBackStillRestoresTheUsersOwn() async throws {
+        let pasteboard = makeClipboard(holding: "the user's own")
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = ClipboardLoan(pasteboard: pasteboard, restoreDelay: .milliseconds(200))
+        clipboard.put("first dictation", restoring: true)
+        clipboard.put("second dictation", restoring: true)
+        #expect(pasteboard.string(forType: .string) == "second dictation")
+        #expect(try await settles(pasteboard, on: "the user's own"))
+        // And it stays: the first paste's restore doesn't fire late with something else.
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(pasteboard.string(forType: .string) == "the user's own")
+    }
+
+    /// Two dictations a moment apart: the first must be read before the second replaces it.
+    @Test func theNextPasteWaitsUntilTheLastOneWasRead() async throws {
+        let pasteboard = makeClipboard(holding: "the user's own")
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = ClipboardLoan(pasteboard: pasteboard, restoreDelay: .milliseconds(300))
+        let clock = ContinuousClock()
+        var start = clock.now
+        await clipboard.waitUntilRead()
+        #expect(clock.now - start < .milliseconds(150))
+
+        clipboard.put("a dictation", restoring: true)
+        start = clock.now
+        await clipboard.waitUntilRead()
+        #expect(clock.now - start >= .milliseconds(250))
+        start = clock.now
+        await clipboard.waitUntilRead()
+        #expect(clock.now - start < .milliseconds(150))
+    }
+
+    @Test func somethingCopiedMeanwhileIsNeverUndone() async throws {
+        let pasteboard = makeClipboard(holding: "the user's own")
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = ClipboardLoan(pasteboard: pasteboard, restoreDelay: .milliseconds(100))
+        clipboard.put("a dictation", restoring: true)
+        pasteboard.clearContents()
+        pasteboard.setString("copied since", forType: .string)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(pasteboard.string(forType: .string) == "copied since")
+        // The next dictation saves that, not what was there before the first.
+        clipboard.put("next dictation", restoring: true)
+        #expect(try await settles(pasteboard, on: "copied since"))
+    }
+
+    @Test func wordsLeftOnTheClipboardStayThere() async throws {
+        let pasteboard = makeClipboard(holding: "the user's own")
+        defer { pasteboard.releaseGlobally() }
+        let clipboard = ClipboardLoan(pasteboard: pasteboard, restoreDelay: .milliseconds(100))
+        clipboard.put("a dictation", restoring: false)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(pasteboard.string(forType: .string) == "a dictation")
+    }
+
+    @Test func notchGatesOwnPasteIsToldFromTheUsersKeys() throws {
+        for isDown in [true, false] {
+            let paste = try #require(TextInserter.pasteKey(isDown: isDown))
+            #expect(TextInserter.isOwnPaste(try #require(NSEvent(cgEvent: paste))))
+        }
+        // The same key from the keyboard carries no mark.
+        let typed = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true))
+        typed.flags = .maskCommand
+        #expect(!TextInserter.isOwnPaste(try #require(NSEvent(cgEvent: typed))))
     }
 }
 

@@ -33,9 +33,30 @@ struct RequestRouterTests {
         #expect(request.session.claudePID == 7)
     }
 
-    @Test func interactiveToolsAreIgnoredInPermissionRequest() {
-        let route = router.route(message(.permissionRequest, ["tool_name": .string("AskUserQuestion")]))
-        #expect(route == .ignore)
+    /// The terminal is asking: the card timed out, was passed through, or its
+    /// reply was lost. The notch alerts unless it already shows that session waiting.
+    @Test func interactiveToolsReachingPermissionRequestAlertUnlessAlreadySeen() {
+        let question = message(.permissionRequest, ["tool_name": .string("AskUserQuestion"), "tool_input": .object([
+            "questions": .array([.object(["question": .string("Q?"), "options": .array([.object(["label": .string("A")])])])]),
+        ])])
+        let plan = message(.permissionRequest, ["tool_name": .string("ExitPlanMode")])
+        // Whatever is switched on or off in the notch, Claude is blocked.
+        for router in [router, RequestRouter(options: .init())] {
+            guard case .attentionIfUnseen(let asked) = router.route(question),
+                  case .attentionIfUnseen(let planned) = router.route(plan) else {
+                Issue.record("Expected fallback alerts, got \(router.route(question)) and \(router.route(plan))")
+                continue
+            }
+            #expect(asked.blocksClaude)
+            #expect(asked.title == "Claude is asking you a question")
+            #expect(asked.message == "**Q?**\n- A")
+            #expect(asked.session.id == "s1")
+            // Ends when the tool finishes, like the PreToolUse alert.
+            #expect(asked.waitingOn?.isFinished(by: "AskUserQuestion", input: .object(["answers": .object([:])])) == true)
+            #expect(asked.waitingOn?.isFinished(by: "Bash", input: .object([:])) == false)
+            #expect(planned.title == "Claude's plan is ready for review")
+            #expect(planned.waitingOn == Notice.Wait(toolName: "ExitPlanMode"))
+        }
     }
 
     @Test func askUserQuestionParsesOptions() throws {

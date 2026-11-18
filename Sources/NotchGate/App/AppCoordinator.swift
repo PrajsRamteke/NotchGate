@@ -45,6 +45,7 @@ final class AppCoordinator {
         island.session.start()
         voice.start()
         ImageIntake.purgeOld()
+        SessionMonitor.purgeOld()
 
         let window = NotchWindowController(viewModel: island)
         window.show()
@@ -108,6 +109,7 @@ final class AppCoordinator {
             if message.expectsReply { responder.send(.passthrough) }
         case .attentionIfUnseen(let notice):
             if !store.isAlerting(for: notice.session.id) { store.post(notice) }
+            if message.expectsReply { responder.send(.passthrough) }
         case .clearSession(let sessionID):
             store.clearSession(sessionID)
         case .toolCompleted(let sessionID, let toolName, let input):

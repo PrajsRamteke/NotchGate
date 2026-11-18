@@ -12,6 +12,17 @@ enum SubmissionGuard {
     static let waitForProof: Duration = .milliseconds(1_200)
     static let maxRetries = 2
 
+    /// Whether sending `text` starts a turn, the only proof of submission there is.
+    ///
+    /// A slash command or a `!` shell line runs inside Claude Code without
+    /// one, so it must never be retried: the extra Returns would land in
+    /// whatever the command just opened (`/model`'s list, `/resume`'s picker).
+    static func startsTurn(_ text: String) -> Bool {
+        // No text at all is a prompt of images only.
+        guard let first = text.first(where: { !$0.isWhitespace }) else { return true }
+        return first != "/" && first != "!"
+    }
+
     /// - Returns: whether the prompt was seen to be submitted.
     @MainActor
     static func ensureSubmitted(

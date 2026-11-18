@@ -50,6 +50,37 @@ struct WorkingTreeTests {
         #expect(tree.entries["/repo/edited.swift"]?.isNew == false)
     }
 
+    // MARK: Finding git
+
+    @Test func neverRunsThePlaceholderGit() {
+        // A Mac without Xcode or the Command Line Tools: `/usr/bin/git` is there, and pops an install dialog.
+        #expect(WorkingTreeSnapshot.locateGit(isExecutable: { $0 == "/usr/bin/git" }) == nil)
+        #expect(!WorkingTreeSnapshot.gitCandidates.contains("/usr/bin/git"))
+        #expect(WorkingTreeSnapshot.gitCandidates.contains("/Library/Developer/CommandLineTools/usr/bin/git"))
+        // Homebrew's wins over the developer tools' own.
+        let found = WorkingTreeSnapshot.locateGit(isExecutable: { $0.hasPrefix("/usr/local/") || $0.hasPrefix("/Library/") })
+        #expect(found == "/usr/local/bin/git")
+    }
+
+    @Test func looksForARepositoryWithoutAskingGit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tree-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = root.appendingPathComponent("repo/Sources/App")
+        let worktree = root.appendingPathComponent("worktree/src")
+        let plain = root.appendingPathComponent("plain/notes")
+        for folder in [nested, worktree, plain, root.appendingPathComponent("repo/.git")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        // A linked worktree's `.git` is a file.
+        try "gitdir: /elsewhere\n".write(to: root.appendingPathComponent("worktree/.git"), atomically: true, encoding: .utf8)
+
+        #expect(WorkingTreeSnapshot.isInsideRepository(nested.path))
+        #expect(WorkingTreeSnapshot.isInsideRepository(root.appendingPathComponent("repo").path))
+        #expect(WorkingTreeSnapshot.isInsideRepository(worktree.path))
+        #expect(!WorkingTreeSnapshot.isInsideRepository(plain.path))
+        #expect(!WorkingTreeSnapshot.isInsideRepository(""))
+    }
+
     // MARK: Tracker
 
     private func event(_ event: HookEvent, _ fields: [String: JSONValue] = [:]) -> BridgeRequest {
@@ -77,6 +108,43 @@ struct WorkingTreeTests {
         #expect(changes.added == 1)
     }
 
+    @Test func aBurstOfBashCallsRunsAtMostOneMoreLook() async {
+        let looks = Looks(Array(repeating: snapshot(["a.swift": 1]), count: 10), holdingFirst: true)
+        let tracker = ActivityTracker(fileExists: { _ in true }, captureWorkingTree: { _ in await looks.next() })
+        let bash: [String: JSONValue] = ["tool_name": .string("Bash"), "tool_input": .object([:])]
+
+        tracker.ingest(event(.userPromptSubmit, ["prompt": .string("go")]))
+        await looks.waitUntilFirstStarts()
+        // Six commands finish while that first look is still running.
+        for _ in 0..<6 { tracker.ingest(event(.postToolUse, bash)) }
+        await looks.release()
+        await tracker.settleFileChanges()
+        #expect(await looks.taken == 2)
+
+        // Nothing is waiting any more, so the next command gets its own look.
+        tracker.ingest(event(.postToolUse, bash))
+        await tracker.settleFileChanges()
+        #expect(await looks.taken == 3)
+    }
+
+    @Test func aLookWaitingItsTurnStillRecordsWhatChanged() async throws {
+        let looks = Looks([
+            snapshot(["a.swift": 1]),                    // turn starts (held)
+            snapshot(["a.swift": 2, "b.swift": 2]),      // the one look for both commands
+        ], holdingFirst: true)
+        let tracker = ActivityTracker(fileExists: { _ in true }, captureWorkingTree: { _ in await looks.next() })
+        let bash: [String: JSONValue] = ["tool_name": .string("Bash"), "tool_input": .object([:])]
+
+        tracker.ingest(event(.userPromptSubmit, ["prompt": .string("go")]))
+        await looks.waitUntilFirstStarts()
+        tracker.ingest(event(.postToolUse, bash))
+        tracker.ingest(event(.postToolUse, bash))
+        await looks.release()
+        await tracker.settleFileChanges()
+
+        #expect(try #require(tracker.sessions["s1"]?.fileChanges).modified == 2)
+    }
+
     @Test func readOnlyToolsDontTriggerALook() async {
         let looks = Looks([snapshot([:])])
         let tracker = ActivityTracker(fileExists: { _ in true }, captureWorkingTree: { _ in await looks.next() })
@@ -89,11 +157,34 @@ struct WorkingTreeTests {
 private actor Looks {
     private var queue: [WorkingTreeSnapshot]
     private(set) var taken = 0
+    /// Keeps the first look "running" until `release()`.
+    private var isHolding: Bool
+    private var held: CheckedContinuation<Void, Never>?
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(_ queue: [WorkingTreeSnapshot]) { self.queue = queue }
+    init(_ queue: [WorkingTreeSnapshot], holdingFirst: Bool = false) {
+        self.queue = queue
+        isHolding = holdingFirst
+    }
 
-    func next() -> WorkingTreeSnapshot? {
+    func next() async -> WorkingTreeSnapshot? {
         taken += 1
+        if isHolding, taken == 1 {
+            startWaiters.forEach { $0.resume() }
+            startWaiters = []
+            await withCheckedContinuation { held = $0 }
+        }
         return queue.isEmpty ? nil : queue.removeFirst()
+    }
+
+    func waitUntilFirstStarts() async {
+        guard taken == 0 else { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func release() {
+        isHolding = false
+        held?.resume()
+        held = nil
     }
 }

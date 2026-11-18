@@ -24,12 +24,12 @@ final class NeedleEngine: @unchecked Sendable {
     private static let libraryInWheel = "needle/libneedle3.dylib"
     /// The engine's JSON reply needs about this much room per second of audio.
     private static let replyBytesPerSecond = 4096
+    /// How long a recording waits its turn behind another before giving up.
+    private static let patience: TimeInterval = 20
 
     private let lock = NSLock()
     private var functions: Library?
     private var loaded: URL?
-    /// The model file in use, kept for as long as the engine may read it.
-    private var weights: Data?
 
     private init() {}
 
@@ -45,7 +45,9 @@ final class NeedleEngine: @unchecked Sendable {
     /// is a code such as "en", or nil to detect it.
     func transcribe(_ audio: [Float], weights: URL, language: String?) throws -> String {
         guard !audio.isEmpty else { return "" }
-        lock.lock()
+        // A call that never came back still holds the engine. Dictation gives up on it and
+        // carries on, so later recordings mustn't each park a thread behind it for ever.
+        guard lock.lock(before: Date(timeIntervalSinceNow: Self.patience)) else { throw VoiceError.timedOut }
         defer { lock.unlock() }
         guard let functions else { throw VoiceError.notReady }
         try use(weights)
@@ -74,11 +76,16 @@ final class NeedleEngine: @unchecked Sendable {
     }
 
     /// Makes `url` the engine's speech model. Called with the lock held.
+    ///
+    /// The engine copies what it needs while it loads and never reads the file's bytes again
+    /// (measured: with them made unreadable afterwards it transcribes the same). So the file
+    /// is mapped, not read, and let go straight after: a second copy of the model would
+    /// otherwise sit in memory for as long as NotchGate runs.
     private func use(_ url: URL) throws {
         guard loaded != url, let functions else { return }
         let data: Data
         do {
-            data = try Data(contentsOf: url)
+            data = try Data(contentsOf: url, options: .mappedIfSafe)
         } catch {
             throw VoiceError.modelLoadFailed(error.localizedDescription)
         }
@@ -88,7 +95,6 @@ final class NeedleEngine: @unchecked Sendable {
         guard status >= 0 else {
             throw VoiceError.modelLoadFailed(Self.message(functions.lastError) ?? "\(url.lastPathComponent) didn't load")
         }
-        weights = data
         loaded = url
     }
 

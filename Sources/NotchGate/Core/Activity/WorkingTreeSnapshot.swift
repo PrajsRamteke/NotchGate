@@ -76,9 +76,10 @@ struct WorkingTreeSnapshot: Equatable, Sendable {
         return WorkingTreeSnapshot(entries: entries)
     }
 
-    /// Snapshot of the repository `cwd` is in; `nil` outside a git repository.
+    /// Snapshot of the repository `cwd` is in; `nil` outside a git repository
+    /// (nothing is run there) or when the Mac has no git.
     static func capture(cwd: String) async -> WorkingTreeSnapshot? {
-        guard let git = CommandRunner.locate("git", searchPath: nil),
+        guard isInsideRepository(cwd), let git = locateGit(),
               FileManager.default.fileExists(atPath: cwd),
               let top = try? await CommandRunner.run(git, ["-C", cwd, "rev-parse", "--show-toplevel"]), top.succeeded,
               // Reading must never take the index lock a commit may be waiting for.
@@ -91,6 +92,39 @@ struct WorkingTreeSnapshot: Equatable, Sendable {
         else { return nil }
         let root = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         return parse(status: status.stdout, root: root, stamp: stamp(ofFileAt:))
+    }
+
+    /// Whether `directory` or a folder above it has a `.git`, found by
+    /// looking rather than by asking git (as `GitBranch` does).
+    static func isInsideRepository(_ directory: String, fileManager: FileManager = .default) -> Bool {
+        guard !directory.isEmpty else { return false }
+        var path = (directory as NSString).standardizingPath
+        while true {
+            if fileManager.fileExists(atPath: (path as NSString).appendingPathComponent(".git")) { return true }
+            let parent = (path as NSString).deletingLastPathComponent
+            guard !parent.isEmpty, parent != path else { return false }
+            path = parent
+        }
+    }
+
+    /// Where a real git may be: Homebrew's, then the one inside Xcode or the
+    /// Command Line Tools.
+    ///
+    /// Never `/usr/bin/git`: on a Mac with neither installed it is a
+    /// placeholder that pops the system's "install the command line developer
+    /// tools" dialog, and a look runs on every prompt and `Bash` call.
+    static var gitCandidates: [String] {
+        // The developer folder `xcode-select` points at, then the usual two.
+        let selected = try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link")
+        let developerFolders = [selected, "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+        return ["/opt/homebrew/bin/git", "/usr/local/bin/git"] + developerFolders.compactMap { $0 }.map { $0 + "/usr/bin/git" }
+    }
+
+    static func locateGit(
+        among candidates: [String] = gitCandidates,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        candidates.first(where: isExecutable)
     }
 
     private static func stamp(ofFileAt path: String) -> Stamp? {

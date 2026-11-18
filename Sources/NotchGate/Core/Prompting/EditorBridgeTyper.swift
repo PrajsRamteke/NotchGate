@@ -25,9 +25,17 @@ enum EditorBridgeTyper {
     }
 
     /// Editor windows with the extension active right now.
-    static var connectedSockets: [URL] {
+    static var connectedSockets: [URL] { liveSockets(in: directory) }
+
+    /// The `<extension-host-pid>.sock` files whose process is still running. A killed
+    /// extension host leaves its socket behind; that is not a connected window.
+    static func liveSockets(in directory: URL) -> [URL] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "sock" }
+        return files.filter { file in
+            guard file.pathExtension == "sock", let pid = pid_t(file.deletingPathExtension().lastPathComponent), pid > 0 else { return false }
+            // EPERM: running, just not ours to signal.
+            return kill(pid, 0) == 0 || errno == EPERM
+        }
     }
 
     static func type(_ payload: PromptPayload, editor: String, processIDs: [Int32]) async throws(PromptDeliveryError) {
@@ -41,22 +49,24 @@ enum EditorBridgeTyper {
         try await deliver(Request(type: "send", pids: processIDs), editor: editor)
     }
 
-    private static func deliver(_ request: Request, editor: String) async throws(PromptDeliveryError) {
-        let sockets = connectedSockets
+    static func deliver(_ request: Request, editor: String, in directory: URL = directory, replyTimeout: Int = 3) async throws(PromptDeliveryError) {
+        let sockets = liveSockets(in: directory)
         guard !sockets.isEmpty else { throw .editorHelperMissing(editor) }
 
         var reachedAnyWindow = false
         for socket in sockets {
-            switch await exchange(request, with: socket) {
-            case .some(let response) where response.ok:
+            switch await exchange(request, with: socket, replyTimeout: replyTimeout) {
+            case .reply(let response) where response.ok:
                 return
-            case .some(let response):
+            case .reply(let response):
                 reachedAnyWindow = true
                 if response.error != "no-terminal" {
                     throw .commandFailed(response.message ?? response.error ?? "\(editor) refused the text")
                 }
-            case .none:
+            case .unreachable:
                 try? FileManager.default.removeItem(at: socket) // Stale: that window is gone.
+            case .noReply:
+                break // A busy window is still there; its socket stays for the next prompt.
             }
         }
         throw reachedAnyWindow ? .targetNotFound("terminal in \(editor)") : .editorHelperMissing(editor)
@@ -65,22 +75,33 @@ enum EditorBridgeTyper {
     /// Whether some editor window can see a terminal for these processes (no typing).
     static func canReach(processIDs: [Int32]) async -> Bool {
         for socket in connectedSockets {
-            if await exchange(Request(type: "find", pids: processIDs), with: socket)?.ok == true { return true }
+            if case .reply(let response) = await exchange(Request(type: "find", pids: processIDs), with: socket), response.ok { return true }
         }
         return false
     }
 
-    /// One request/response over a window's socket; `nil` if the window is unreachable.
-    private static func exchange(_ request: Request, with socket: URL) async -> Response? {
+    private enum Exchange {
+        case reply(Response)
+        /// Nothing listens on the socket any more.
+        case unreachable
+        /// Connected, but no answer in time (the extension host is busy).
+        case noReply
+    }
+
+    /// One request/response over a window's socket.
+    private static func exchange(_ request: Request, with socket: URL, replyTimeout: Int = 3) async -> Exchange {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let connection = try? UnixSocket.connect(to: socket) else {
-                    return continuation.resume(returning: nil)
+                    return continuation.resume(returning: .unreachable)
                 }
                 defer { connection.close() }
-                connection.setReceiveTimeout(seconds: 3)
-                guard (try? connection.sendFrame(request)) != nil else { return continuation.resume(returning: nil) }
-                continuation.resume(returning: try? connection.receiveFrame(Response.self))
+                connection.setReceiveTimeout(seconds: replyTimeout)
+                guard (try? connection.sendFrame(request)) != nil,
+                      let response = try? connection.receiveFrame(Response.self) else {
+                    return continuation.resume(returning: .noReply)
+                }
+                continuation.resume(returning: .reply(response))
             }
         }
     }

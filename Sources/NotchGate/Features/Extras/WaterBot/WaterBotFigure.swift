@@ -311,12 +311,7 @@ struct WaterBotFigure: View {
             for index in 0..<3 {
                 let phase = (time * 0.45 + Double(index) / 3).truncatingRemainder(dividingBy: 1)
                 let point = CGPoint(x: shell.maxX + 4 + phase * 14, y: shell.minY + 4 - phase * 24)
-                var snore = context
-                snore.opacity = sin(phase * .pi)
-                snore.draw(
-                    Text("z").font(.system(size: 9 + phase * 6, weight: .heavy, design: .rounded)).foregroundColor(Palette.shell.base),
-                    at: point
-                )
+                context.drawSnore(phase: phase, color: Palette.shell.base, at: point)
             }
         default:
             break

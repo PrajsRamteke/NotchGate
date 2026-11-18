@@ -46,15 +46,6 @@ final class UpdateChecker {
         let isAppBundle = bundle.bundleURL.pathExtension == "app"
         installedCommit = (isAppBundle && commit != nil && commit != "unknown") ? commit : nil
         if installedCommit == nil { state = .unsupported }
-
-        // Relaunched after an update but still on the same commit: the installer put the
-        // old build back. Say so, instead of quietly offering the same update again.
-        if let startedFrom = defaults.string(forKey: Self.updateStartedFromKey) {
-            defaults.removeObject(forKey: Self.updateStartedFromKey)
-            if let installedCommit, startedFrom == installedCommit {
-                state = .failed("The update ran, but NotchGate is still on \(installedCommit.prefix(7)). See the log for details.")
-            }
-        }
     }
 
     var shortInstalledCommit: String? { installedCommit.map { String($0.prefix(7)) } }
@@ -62,6 +53,7 @@ final class UpdateChecker {
 
     /// Checks shortly after launch, then periodically while enabled.
     func start() {
+        reportUnappliedUpdate()
         guard installedCommit != nil else { return }
         schedule?.cancel()
         schedule = Task { [weak self] in
@@ -70,6 +62,18 @@ final class UpdateChecker {
                 if self?.settings.checkForUpdates == true { await self?.check(userInitiated: false) }
                 try? await Task.sleep(for: Self.checkInterval)
             }
+        }
+    }
+
+    /// Relaunched after an update but still on the same commit: the installer put the
+    /// old build back. Say so, instead of quietly offering the same update again.
+    /// Only the real app launch asks (from `start`): a headless `NotchGate --setup`
+    /// run by the installer must leave the marker for the app that follows it.
+    private func reportUnappliedUpdate() {
+        guard let startedFrom = defaults.string(forKey: Self.updateStartedFromKey) else { return }
+        defaults.removeObject(forKey: Self.updateStartedFromKey)
+        if let installedCommit, startedFrom == installedCommit {
+            state = .failed("The update ran, but NotchGate is still on \(installedCommit.prefix(7)). See the log for details.")
         }
     }
 

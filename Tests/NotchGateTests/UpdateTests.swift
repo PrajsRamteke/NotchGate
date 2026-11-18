@@ -28,9 +28,11 @@ struct UpdateTests {
     @Test @MainActor func relaunchOnTheSameCommitReportsTheUpdateDidNotApply() throws {
         let defaults = try #require(UserDefaults(suiteName: "updates-\(UUID())"))
         let settings = AppSettings(defaults: defaults)
+        settings.checkForUpdates = false
         defaults.set("1111111aaaa", forKey: UpdateChecker.updateStartedFromKey)
 
         let checker = UpdateChecker(settings: settings, bundle: try appBundle(commit: "1111111aaaa"), defaults: defaults)
+        checker.start()
         guard case .failed(let message) = checker.state else {
             Issue.record("expected a failure, got \(checker.state)")
             return
@@ -41,11 +43,36 @@ struct UpdateTests {
 
     @Test @MainActor func relaunchOnANewCommitIsQuiet() throws {
         let defaults = try #require(UserDefaults(suiteName: "updates-\(UUID())"))
+        let settings = AppSettings(defaults: defaults)
+        settings.checkForUpdates = false
         defaults.set("1111111aaaa", forKey: UpdateChecker.updateStartedFromKey)
 
-        let checker = UpdateChecker(settings: AppSettings(defaults: defaults), bundle: try appBundle(commit: "2222222bbbb"), defaults: defaults)
+        let checker = UpdateChecker(settings: settings, bundle: try appBundle(commit: "2222222bbbb"), defaults: defaults)
+        checker.start()
         #expect(checker.state == .idle)
         #expect(defaults.string(forKey: UpdateChecker.updateStartedFromKey) == nil)
+    }
+
+    /// `NotchGate --setup`, run by the installer before the app relaunches, builds the
+    /// checker too. It must not use up the marker the real launch is about to read.
+    @Test @MainActor func aHeadlessRunLeavesTheUpdateMarkerForTheApp() throws {
+        let defaults = try #require(UserDefaults(suiteName: "updates-\(UUID())"))
+        defaults.set("1111111aaaa", forKey: UpdateChecker.updateStartedFromKey)
+
+        let headless = UpdateChecker(settings: AppSettings(defaults: defaults), bundle: try appBundle(commit: "1111111aaaa"), defaults: defaults)
+        #expect(headless.state == .idle)
+        #expect(defaults.string(forKey: UpdateChecker.updateStartedFromKey) == "1111111aaaa")
+    }
+
+    @Test func anInAppUpdateSkipsFirstInstallSetupAndInstallerOverrides() {
+        let environment = Updater.installerEnvironment(inherited: [
+            "HOME": "/Users/me", "PATH": "/custom/bin",
+            "NOTCHGATE_RELEASE_URL": "https://example.com/fork", "NOTCHGATE_UPDATE": "0",
+        ])
+        #expect(environment["NOTCHGATE_UPDATE"] == "1")
+        #expect(environment["NOTCHGATE_RELEASE_URL"] == nil)
+        #expect(environment["HOME"] == "/Users/me")
+        #expect(environment["PATH"]?.hasPrefix("/opt/homebrew/bin:") == true)
     }
 
     /// A throwaway `NotchGate.app` whose Info.plist records `commit`, like `Scripts/bundle.sh` writes.

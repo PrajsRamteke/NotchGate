@@ -415,6 +415,8 @@ private struct ShortcutRecorderButton: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: recorder.isRecording)
+        // Collapsed or switched off mid-recording: stop, or the shortcut stays paused.
+        .onDisappear { recorder.cancel() }
     }
 
     private var keycaps: [String] {

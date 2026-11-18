@@ -7,7 +7,8 @@ protocol DecisionResponder: AnyObject, Sendable {
     func send(_ decision: BridgeDecision)
 }
 
-/// FIFO queue of requests awaiting the user, plus the current transient notice.
+/// FIFO queue of requests awaiting the user, plus the current transient notice
+/// and the alerts for sessions blocked in the terminal.
 ///
 /// "Composers" (`.completion`) are special: they never block Claude, so once
 /// parked they leave the island free and live on in the hover panel's rows.
@@ -22,8 +23,14 @@ final class RequestStore {
     private var queue: [Pending] = []
     private var noticeTask: Task<Void, Never>?
     private var parked: Set<UUID> = []
+    /// The transient notice; never held while an alert is waiting.
+    private var passingNotice: Notice?
+    /// Alerts that Claude is blocked in the terminal, oldest first: one per
+    /// session, so one session's wait never erases another's.
+    private var alerts: [Notice] = []
 
-    private(set) var notice: Notice?
+    /// What the notch shows: the newest alert, else the passing notice.
+    var notice: Notice? { alerts.last ?? passingNotice }
     /// Prompts typed for a busy session, delivered the moment it finishes.
     private(set) var queuedPrompts: [String: String] = [:]
 
@@ -32,10 +39,14 @@ final class RequestStore {
     var current: ClaudeRequest? { visible.first?.request }
     var pendingCount: Int { visible.count }
     var hasPending: Bool { !visible.isEmpty }
+    /// Everything waiting on the user: the visible cards plus the alerts.
+    var waitingCount: Int { pendingCount + alerts.count }
 
     enum QueueChange {
         case added(ClaudeRequest)
         case removed(ClaudeRequest, answered: Bool)
+        /// A composer left the island for its session row; nothing was answered.
+        case parked(ClaudeRequest)
     }
 
     /// Notified on every queue mutation (sound, hotkeys, expansion policy).
@@ -80,7 +91,8 @@ final class RequestStore {
             if keepingComposer, case .completion = pending.request.kind { continue }
             resolve(pending.request.id, with: .passthrough)
         }
-        if notice?.session.id == sessionID { dismissNotice() }
+        alerts.removeAll { $0.session.id == sessionID }
+        if let passingNotice, passingNotice.session.id == sessionID { dismissNotice(passingNotice.id) }
     }
 
     /// A tool finished running, so it was approved somewhere else (terminal,
@@ -91,15 +103,14 @@ final class RequestStore {
                   permission.toolName == toolName, permission.input == input else { continue }
             resolve(pending.request.id, with: .passthrough)
         }
-        if let notice, notice.session.id == sessionID,
-           notice.waitingOn?.isFinished(by: toolName, input: input) == true {
-            dismissNotice()
+        alerts.removeAll {
+            $0.session.id == sessionID && $0.waitingOn?.isFinished(by: toolName, input: input) == true
         }
     }
 
     /// The notch is already showing that this session waits on the user.
     func isAlerting(for sessionID: String) -> Bool {
-        pendingRequest(for: sessionID) != nil || (notice?.blocksClaude == true && notice?.session.id == sessionID)
+        pendingRequest(for: sessionID) != nil || alerts.contains { $0.session.id == sessionID }
     }
 
     /// Resolves every waiting permission card that `predicate` accepts.
@@ -136,8 +147,17 @@ final class RequestStore {
 
     /// Tucks a composer away: the island frees up, its session row keeps it.
     func park(_ id: UUID) {
-        guard queue.contains(where: { $0.request.id == id }) else { return }
+        guard !parked.contains(id), let pending = queue.first(where: { $0.request.id == id }) else { return }
         parked.insert(id)
+        onQueueChange?(.parked(pending.request))
+    }
+
+    /// Tucks away every composer on the island, including ones queued behind
+    /// another card, so none covers an alert that Claude is blocked.
+    func parkComposers() {
+        for pending in visible {
+            if case .completion = pending.request.kind { park(pending.request.id) }
+        }
     }
 
     /// The live composer for a session, if its background Stop hook is waiting.
@@ -174,37 +194,44 @@ final class RequestStore {
     // MARK: Notices
 
     /// Shows a notice. A passing one never covers an alert that Claude is
-    /// blocked, and alerts stay until the wait is over or the user dismisses them.
+    /// blocked, and alerts stay until the wait is over or the user dismisses
+    /// them. Each session keeps its own alert; the newest is the one shown.
     func post(_ notice: Notice) {
-        if !notice.blocksClaude, self.notice?.blocksClaude == true { return }
-        self.notice = notice
-        if notice.blocksClaude {
-            noticeTask?.cancel()
-            onAlert?(notice)
-        } else {
-            scheduleNoticeDismissal()
+        guard notice.blocksClaude else {
+            guard alerts.isEmpty else { return }
+            passingNotice = notice
+            return scheduleNoticeDismissal()
         }
+        noticeTask?.cancel()
+        passingNotice = nil
+        alerts.removeAll { $0.session.id == notice.session.id }
+        alerts.append(notice)
+        onAlert?(notice)
     }
 
     /// Pauses auto-dismissal while the user is reading (hovering) the notice.
     func holdNotice(_ held: Bool) {
-        guard notice != nil else { return }
+        guard passingNotice != nil else { return }
         if held { noticeTask?.cancel() } else { scheduleNoticeDismissal() }
     }
 
     private func scheduleNoticeDismissal() {
-        guard let notice, !notice.blocksClaude else { return }
-        let id = notice.id
+        guard let id = passingNotice?.id else { return }
         noticeTask?.cancel()
         noticeTask = Task { [weak self] in
             try? await Task.sleep(for: Self.noticeDuration)
-            guard !Task.isCancelled, self?.notice?.id == id else { return }
-            self?.notice = nil
+            guard !Task.isCancelled, self?.passingNotice?.id == id else { return }
+            self?.passingNotice = nil
         }
     }
 
-    func dismissNotice() {
+    /// Dismisses the notice with `id`, or the one on screen when none is given.
+    /// Another session's alert that is still waiting shows next.
+    func dismissNotice(_ id: Notice.ID? = nil) {
+        guard let id = id ?? notice?.id else { return }
+        alerts.removeAll { $0.id == id }
+        guard passingNotice?.id == id else { return }
         noticeTask?.cancel()
-        notice = nil
+        passingNotice = nil
     }
 }

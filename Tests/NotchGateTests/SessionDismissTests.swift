@@ -8,11 +8,13 @@ import Testing
 struct SessionDismissTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-    private func event(_ event: HookEvent, session: String = "s1", _ fields: [String: JSONValue] = [:]) -> BridgeRequest {
+    private func event(
+        _ event: HookEvent, session: String = "s1", pid: Int32 = 0, _ fields: [String: JSONValue] = [:]
+    ) -> BridgeRequest {
         var payload = fields
         payload["session_id"] = .string(session)
         payload["cwd"] = .string("/tmp/shop")
-        return BridgeRequest(event: event, payload: .object(payload), origin: ProcessOrigin(claudePID: 0))
+        return BridgeRequest(event: event, payload: .object(payload), origin: ProcessOrigin(claudePID: pid))
     }
 
     /// Sessions that ran a turn and stopped, so they can be dismissed.
@@ -96,6 +98,56 @@ struct SessionDismissTests {
         tracker.dismiss("s1", now: now)
         tracker.prune(now: now.addingTimeInterval(ActivityTracker.staleAfter + 1))
         #expect(tracker.dismissed.isEmpty)
+    }
+
+    @Test func aSessionWithNoProcessToAskStillTimesOut() {
+        let tracker = tracker(with: ["s1"])
+        tracker.prune(now: now.addingTimeInterval(ActivityTracker.staleAfter - 1))
+        #expect(tracker.sessions["s1"] != nil)
+        tracker.prune(now: now.addingTimeInterval(ActivityTracker.staleAfter + 1))
+        #expect(tracker.sessions.isEmpty)
+    }
+
+    @Test func aSessionWhoseClaudeIsStillRunningOutlivesTheTimeout() {
+        // This test process stands in for a Claude left open in a terminal.
+        let heard = Date()
+        let tracker = ActivityTracker(fileExists: { _ in false })
+        for id in ["open", "hidden"] {
+            tracker.ingest(event(.userPromptSubmit, session: id, pid: getpid()), now: heard)
+            tracker.ingest(event(.stop, session: id, pid: getpid()), now: heard)
+        }
+        tracker.dismiss("hidden", now: heard)
+
+        tracker.prune(now: heard.addingTimeInterval(ActivityTracker.staleAfter * 4))
+        #expect(tracker.sessions["open"] != nil)
+        // Still dismissed too, so the Resume widget doesn't offer a session that's open.
+        #expect(tracker.dismissed["hidden"] != nil)
+    }
+
+    @Test func aSessionWhoseClaudeIsGoneIsDroppedAtOnce() throws {
+        let finished = Process()
+        finished.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try finished.run()
+        finished.waitUntilExit()
+        let tracker = ActivityTracker(fileExists: { _ in false })
+        for id in ["closed", "hidden"] {
+            tracker.ingest(event(.userPromptSubmit, session: id, pid: finished.processIdentifier), now: now)
+            tracker.ingest(event(.stop, session: id, pid: finished.processIdentifier), now: now)
+        }
+        tracker.dismiss("hidden", now: now)
+
+        tracker.prune(now: now.addingTimeInterval(1))
+        #expect(tracker.sessions.isEmpty)
+        #expect(tracker.dismissed.isEmpty)
+    }
+
+    @Test func aReusedProcessIdDoesNotKeepASessionAround() {
+        // Last heard from before this process existed: its id belonged to another process then.
+        let heard = Date(timeIntervalSince1970: 1_000_000_000)
+        let tracker = ActivityTracker(fileExists: { _ in false })
+        tracker.ingest(event(.userPromptSubmit, pid: getpid()), now: heard)
+        tracker.prune(now: heard.addingTimeInterval(60))
+        #expect(tracker.sessions.isEmpty)
     }
 
     @Test func viewModelReleasesTheSessionsCardsAndQueuedPrompt() {

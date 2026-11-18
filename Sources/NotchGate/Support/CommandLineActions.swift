@@ -53,7 +53,7 @@ enum CommandLineActions {
             report("✗ Hook installation failed: \(installer.status)")
             return false
         }
-        report("✓ Hooks installed → ~/.claude/settings.json (backup saved alongside)")
+        report("✓ Hooks installed → ~/.claude/settings.json (a backup is saved alongside whenever it changes)")
         for command in installer.conflictingCommands {
             report("⚠ Another PermissionRequest hook may race NotchGate: \(command)")
             report("  Remove it from ~/.claude/settings.json if prompts behave oddly.")

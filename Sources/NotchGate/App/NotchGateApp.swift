@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLineActions.runIfRequested() { return }
         LaunchAtLogin.enableByDefault()
         coordinator.start()
+        // An app update brings a newer editor helper; hand it to the editors that have the old one.
+        Task { await coordinator.editorHelper.upgradeIfNeeded() }
         Log.app.info("NotchGate started")
     }
 

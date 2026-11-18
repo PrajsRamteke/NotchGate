@@ -91,8 +91,14 @@ public struct UnixSocket: Sendable {
 
     // MARK: I/O
 
-    /// Writes the full buffer, retrying on partial writes.
+    /// Longest `send` waits, in total, for a peer that has stopped reading.
+    public static let sendTimeout: TimeInterval = 5
+
+    /// Writes the full buffer, retrying on partial writes. On a non-blocking
+    /// socket a full buffer (8 KB by default) is not an error: this waits for
+    /// the peer to drain it, up to `sendTimeout` for the whole buffer.
     public func send(_ data: Data) throws {
+        let deadline = DispatchTime.now() + Self.sendTimeout
         try data.withUnsafeBytes { raw in
             guard var pointer = raw.baseAddress else { return }
             var remaining = raw.count
@@ -100,11 +106,29 @@ public struct UnixSocket: Sendable {
                 let written = Darwin.write(fd, pointer, remaining)
                 if written < 0 {
                     if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        try waitUntilWritable(by: deadline)
+                        continue
+                    }
                     throw SocketError.system(operation: "write", code: errno)
                 }
                 remaining -= written
                 pointer = pointer.advanced(by: written)
             }
+        }
+    }
+
+    /// Blocks until the socket takes more bytes (or fails, which the next
+    /// `write` reports). Throws `.timedOut` once `deadline` has passed.
+    private func waitUntilWritable(by deadline: DispatchTime) throws {
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { throw SocketError.timedOut }
+            let milliseconds = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
+            var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let ready = poll(&descriptor, 1, Int32(max(1, milliseconds)))
+            if ready > 0 { return }
+            if ready < 0, errno != EINTR { throw SocketError.system(operation: "poll", code: errno) }
         }
     }
 

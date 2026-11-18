@@ -14,6 +14,8 @@ final class EditorHelperInstaller {
     }
 
     static let extensionID = "notchgate.notchgate-bridge"
+    /// The helper this build ships: `version` in EditorExtension/package.json (a test keeps them in step).
+    static let bundledVersion = "1.0.2"
 
     private(set) var editors: [Editor] = []
     private(set) var installed: Set<String> = []
@@ -30,10 +32,25 @@ final class EditorHelperInstaller {
         installed = Set(editors.filter(Self.isInstalled).map(\.name))
     }
 
+    /// Updates the extension where an older one is installed, so its fixes arrive
+    /// with the app. Never installs where the user hasn't opted in (or has removed it).
+    func upgradeIfNeeded() async {
+        refresh()
+        let outdated = editors.filter { Self.needsUpgrade(extensionFolders: Self.extensionFolders(in: $0)) }
+        // Dev builds ship no package; nothing to hand over.
+        guard !outdated.isEmpty, Self.bundledVSIX != nil else { return }
+        Log.hooks.info("Upgrading the editor helper to \(Self.bundledVersion, privacy: .public)")
+        _ = await install(into: outdated)
+    }
+
     /// Installs (or updates) the extension in every editor found.
     @discardableResult
     func install() async -> [String: Bool] {
         refresh()
+        return await install(into: editors)
+    }
+
+    private func install(into editors: [Editor]) async -> [String: Bool] {
         guard let vsix = Self.bundledVSIX else {
             lastError = "The editor helper package is missing from this build."
             return [:]
@@ -80,8 +97,25 @@ final class EditorHelperInstaller {
     }
 
     private static func isInstalled(_ editor: Editor) -> Bool {
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: editor.extensionsDirectory.path)) ?? []
-        return entries.contains { $0.hasPrefix(extensionID + "-") }
+        !extensionFolders(in: editor).isEmpty
+    }
+
+    /// The helper's folders (`notchgate.notchgate-bridge-1.0.1`) in an editor's extensions
+    /// directory, without those the editor has marked as uninstalled but not yet deleted.
+    static func extensionFolders(in editor: Editor) -> [String] {
+        let directory = editor.extensionsDirectory
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let obsolete = (try? Data(contentsOf: directory.appendingPathComponent(".obsolete")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        return entries.filter { $0.hasPrefix(extensionID + "-") && obsolete[$0] as? Bool != true }
+    }
+
+    /// True when the helper is installed and every copy is older than `version`.
+    static func needsUpgrade(extensionFolders: [String], to version: String = bundledVersion) -> Bool {
+        let installed = extensionFolders
+            .filter { $0.hasPrefix(extensionID + "-") }
+            .map { String($0.dropFirst(extensionID.count + 1).prefix { $0.isNumber || $0 == "." }) }
+        return !installed.isEmpty && installed.allSatisfy { $0.compare(version, options: .numeric) == .orderedAscending }
     }
 
     /// Shipped in `NotchGate.app/Contents/Resources`, or next to a dev build.

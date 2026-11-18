@@ -122,6 +122,29 @@ struct SessionWidgetTests {
         #expect(!FileManager.default.fileExists(atPath: old.path))
     }
 
+    @Test func sweepsOldSessionFilesWhateverWidgetsAreOn() throws {
+        // The relay writes these for the Usage widget too; no monitor needs to be running to tidy them.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sessions-sweep-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func file(_ name: String, age: TimeInterval) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try Data("{}".utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+            return url
+        }
+        let old = try file("old.json", age: SessionMonitor.retention + 60)
+        let fresh = try file("fresh.json", age: 60)
+        let other = try file("notes.txt", age: SessionMonitor.retention + 60)
+
+        SessionMonitor.sweep(directory, now: now)
+        #expect(!FileManager.default.fileExists(atPath: old.path))
+        #expect(FileManager.default.fileExists(atPath: fresh.path))
+        #expect(FileManager.default.fileExists(atPath: other.path))
+        // A folder that was never created is nothing to do.
+        SessionMonitor.sweep(directory.appendingPathComponent("missing"), now: now)
+    }
+
     @Test func shortensTokenCounts() {
         #expect(SessionUsageDetails.tokenPhrase(200_000) == "200K")
         #expect(SessionUsageDetails.tokenPhrase(1_000_000) == "1M")

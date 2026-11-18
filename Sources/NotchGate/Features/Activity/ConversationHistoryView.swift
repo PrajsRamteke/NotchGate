@@ -81,18 +81,25 @@ struct ConversationHistoryView: View {
         let id = sessionID
         let path = transcriptPath
         var lastStamp: SessionTranscript.Stamp?
+        // Remembers how far it has read, so a pass only parses what was added.
+        var follower = SessionTranscript.Follower()
         while !Task.isCancelled {
             let previous = lastStamp
-            let result = await Task.detached(priority: .utility) { () -> (SessionTranscript.Stamp?, LoadState?) in
+            let reader = follower
+            typealias Pass = (stamp: SessionTranscript.Stamp?, follower: SessionTranscript.Follower, state: LoadState?)
+            let result = await Task.detached(priority: .utility) { () -> Pass in
                 // Looked up each pass: the file may not exist yet on a brand-new session.
-                guard let url = SessionTranscript.url(sessionID: id, reportedPath: path) else { return (nil, .unavailable) }
+                guard let url = SessionTranscript.url(sessionID: id, reportedPath: path) else { return (nil, reader, .unavailable) }
                 let stamp = SessionTranscript.stamp(of: url)
-                if let stamp, stamp == previous { return (stamp, nil) }
-                return (stamp, SessionTranscript.messages(in: url).map(LoadState.loaded) ?? .unavailable)
+                if let stamp, stamp == previous { return (stamp, reader, nil) }
+                var reader = reader
+                let messages = reader.update(from: url)
+                return (stamp, reader, messages.map(LoadState.loaded) ?? .unavailable)
             }.value
             guard !Task.isCancelled else { return }
-            lastStamp = result.0
-            if let next = result.1, next != state { state = next }
+            lastStamp = result.stamp
+            follower = result.follower
+            if let next = result.state, next != state { state = next }
             try? await Task.sleep(for: .milliseconds(600))
         }
     }

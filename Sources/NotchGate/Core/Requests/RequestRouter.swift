@@ -11,8 +11,9 @@ enum RequestRoute: Equatable {
     /// off in the notch. Always alert (whatever the notice settings), then
     /// reply `.passthrough` so the terminal asks.
     case attention(Notice)
-    /// A Notification says Claude is blocked on the user. Alert only if the
-    /// notch isn't already showing a card or alert for that session.
+    /// Claude is blocked on the user, but a card or alert for it is normally up
+    /// already. Alert only if the notch shows neither for that session; reply
+    /// `.passthrough` if the hook is waiting.
     case attentionIfUnseen(Notice)
     /// The user is back at the terminal for this session; clear stale cards.
     case clearSession(String)
@@ -68,9 +69,20 @@ struct RequestRouter {
 
         switch message.event {
         case .permissionRequest:
-            // Interactive tools are answered through PreToolUse. If one reaches
-            // PermissionRequest, the user chose the terminal: stay out of the way.
-            guard !HookPolicy.interactiveTools.contains(toolName) else { return .ignore }
+            // Interactive tools are answered through PreToolUse. One that reaches
+            // PermissionRequest is being asked in the terminal: by the user's
+            // choice (that alert is already up), or because its card timed out,
+            // was passed through, or its reply was lost. Never leave that silent.
+            guard !HookPolicy.interactiveTools.contains(toolName) else {
+                let isQuestion = toolName == "AskUserQuestion"
+                return .attentionIfUnseen(Notice(
+                    session: session,
+                    title: isQuestion ? "Claude is asking you a question" : "Claude's plan is ready for review",
+                    message: isQuestion ? PayloadParsers.question(from: toolInput).map(Self.questionSummary) : nil,
+                    tone: .attention,
+                    waitingOn: Notice.Wait(toolName: toolName)
+                ))
+            }
             // A type switched off in "Show in notch" is answered in the terminal,
             // but the notch still says Claude is waiting there.
             let isFileEdit = Self.fileEditTools.contains(toolName)

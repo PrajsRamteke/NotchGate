@@ -82,6 +82,8 @@ enum ModelPricing {
 
     /// Most specific id first: `claude-opus-4-5` must match before `claude-opus-4`.
     static let table: [(prefix: String, rates: Rates)] = [
+        ("claude-fable-5-2", Rates(input: 8, output: 40, cacheRead: 0.20)),
+        ("claude-mythos-5-2", Rates(input: 8, output: 40, cacheRead: 0.20)),
         ("claude-fable-5-1", Rates(input: 10, output: 50, cacheRead: 0.25)),
         ("claude-mythos-5-1", Rates(input: 10, output: 50, cacheRead: 0.25)),
         ("claude-fable-5", Rates(input: 10, output: 50)),
@@ -93,7 +95,7 @@ enum ModelPricing {
         ("claude-opus-4-6", Rates(input: 5, output: 25)),
         ("claude-opus-4-5", Rates(input: 5, output: 25)),
         ("claude-opus-4", Rates(input: 15, output: 75)),
-        ("claude-sonnet-5-5", Rates(input: 2, output: 10, cacheRead: 0.20)),
+        ("claude-sonnet-5-5", Rates(input: 2, output: 10, cacheRead: 0.10)),
         ("claude-sonnet-5", Rates(input: 2, output: 10)),
         ("claude-sonnet-4", Rates(input: 3, output: 15)),
         ("claude-3-7-sonnet", Rates(input: 3, output: 15)),
@@ -105,8 +107,10 @@ enum ModelPricing {
     /// Claude Haiku 5.5 charges more once a prompt passes 100K tokens.
     static let haikuLongPromptThreshold = 100_000
     static let haikuLongPrompt = Rates(input: 0.50, output: 2.50)
-    /// Fast mode runs the same model at double the price (Opus 5 and 5.5).
+    /// Fast mode runs the same model at double the price. Only these have one:
+    /// Opus 5.5, 5 and 4.8, Fable 5.2 and Mythos 5.2.
     static let fastModeMultiplier = 2.0
+    static let fastModePrefixes = ["claude-opus-5", "claude-opus-4-8", "claude-fable-5-2", "claude-mythos-5-2"]
     static let webSearchPrice = 0.01
 
     static func rates(for model: String) -> Rates? {
@@ -126,7 +130,7 @@ enum ModelPricing {
             + Double(usage.cacheRead) * rates.cacheRead
             + Double(usage.cacheWrite5m) * rates.cacheWrite5m
             + Double(usage.cacheWrite1h) * rates.cacheWrite1h
-        let fast = isFast && (id.hasPrefix("claude-opus-5")) ? fastModeMultiplier : 1
+        let fast = isFast && fastModePrefixes.contains(where: id.hasPrefix) ? fastModeMultiplier : 1
         return perMillion / 1_000_000 * fast + Double(usage.webSearches) * webSearchPrice
     }
 }

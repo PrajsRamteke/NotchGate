@@ -37,12 +37,17 @@ final class ComposerController {
     init(store: RequestStore, activity: ActivityTracker) {
         self.store = store
         self.activity = activity
+        // A session with a card still up is waiting on that, whatever else says it's idle.
+        activity.hasPendingRequest = { [weak store] sessionID in store?.pendingRequest(for: sessionID) != nil }
     }
 
     func availability(for target: PromptTarget) -> ComposerAvailability {
         if target.isPreview { return .types(into: "your terminal") }
         guard ProcessInspector.isAlive(target.claudePID) else {
             return .unavailable(PromptDeliveryError.sessionEnded.localizedDescription)
+        }
+        guard ProcessInspector.receivesTyping(target.claudePID) else {
+            return .unavailable(PromptDeliveryError.notInForeground.localizedDescription)
         }
         let host = dispatcher.host(for: target.claudePID)
         if host.isSupported { return .types(into: host.displayName) }
@@ -64,9 +69,11 @@ final class ComposerController {
             return .failed(.awaitingAnswer(reason), fallback: nil)
         }
         // Mid-turn, Claude queues the prompt and the hook fires later, so only an
-        // idle session gives a clear "it was submitted" signal.
+        // idle session gives a clear "it was submitted" signal, and only for
+        // text that starts a turn.
         let session = activity.sessions[target.sessionID]
         let canConfirm = session?.canDismiss == true // idle or finished
+            && SubmissionGuard.startsTurn(text)
         let previousTurn = session?.turnStartedAt
         do {
             let host = try await dispatcher.type(text, images: images.map(\.url), into: target)

@@ -4,6 +4,9 @@
 #   ./install.sh               build, install, connect to Claude Code, launch
 #   ./install.sh --uninstall   remove hooks, login item, app and hook binary
 #
+# NOTCHGATE_UPDATE=1 (set by the app's own updater) only swaps the app and
+# relaunches it: hooks, the editor helper and launch at login stay as they are.
+#
 # Works from a cloned repo (builds it), or piped from curl (downloads the
 # prebuilt app, building from source only as a fallback):
 #   curl -fsSL https://raw.githubusercontent.com/PrajsRamteke/NotchGate/main/install.sh | bash
@@ -22,10 +25,17 @@ warn() { printf "\033[33m⚠\033[0m %s\n" "$1"; }
 fail() { printf "\033[31m✗\033[0m %s\n" "$1" >&2; exit 1; }
 
 installed_app() {
-    for dir in /Applications "$HOME/Applications"; do
-        [[ -d "$dir/$APP_NAME" ]] && { echo "$dir/$APP_NAME"; return 0; }
+    # NOTCHGATE_INSTALL_DIR first: when set, that is where this run installs.
+    for dir in "${NOTCHGATE_INSTALL_DIR:-}" /Applications "$HOME/Applications"; do
+        [[ -n "$dir" && -d "$dir/$APP_NAME" ]] && { echo "$dir/$APP_NAME"; return 0; }
     done
     return 0
+}
+
+# True while Claude Code's settings still run the hook binary (as a hook, or as
+# the status line relay).
+hooks_referenced() {
+    grep -q "notchgate-hook" "$HOME/.claude/settings.json" 2>/dev/null
 }
 
 quit_running_app() {
@@ -37,8 +47,36 @@ quit_running_app() {
 # ── Uninstall ────────────────────────────────────────────────────────────────
 if [[ "${1:-}" == "--uninstall" ]]; then
     bold "Uninstalling NotchGate"
-    APP="$(installed_app || true)"
-    [[ -n "$APP" ]] && "$APP/Contents/MacOS/NotchGate" --uninstall || warn "App not found; skipping hook removal"
+    APP="$(installed_app)"
+    # ~/.notchgate holds the hook binary. It may only go once nothing in Claude
+    # Code's settings runs it: a missing command fails every hook event in every
+    # session, while the leftover binary just exits quietly when the app is gone.
+    if [[ -z "$APP" ]]; then
+        if hooks_referenced; then
+            warn "NotchGate.app was not found, so its Claude Code hooks were not removed." >&2
+            cat >&2 <<EOF
+  ~/.claude/settings.json still runs ~/.notchgate/bin/notchgate-hook, so
+  ~/.notchgate was left in place. To finish, either:
+    • install NotchGate again, then uninstall it:
+        curl -fsSL $RAW_INSTALLER | bash
+        curl -fsSL $RAW_INSTALLER | bash -s -- --uninstall
+    • or delete the entries that mention notchgate-hook from
+      ~/.claude/settings.json yourself, then run this again. If the status line
+      is one of them, your own is saved in
+      ~/Library/Application Support/NotchGate/statusline-original.json
+EOF
+            fail "NotchGate is not fully removed."
+        fi
+    elif ! "$APP/Contents/MacOS/NotchGate" --uninstall || hooks_referenced; then
+        warn "NotchGate could not remove its Claude Code hooks." >&2
+        cat >&2 <<EOF
+  ~/.claude/settings.json still runs ~/.notchgate/bin/notchgate-hook, so
+  $APP and ~/.notchgate were left in place.
+  To finish, check that ~/.claude/settings.json is valid JSON (NotchGate saves
+  backups next to it as settings.json.notchgate-*.bak), then run this again.
+EOF
+        fail "NotchGate is not removed."
+    fi
     quit_running_app
     [[ -n "$APP" ]] && rm -rf "$APP"
     rm -rf "$HOME/.notchgate"
@@ -101,8 +139,12 @@ fi
 # From a clone, build that checkout (your local changes). Piped from curl, use the
 # prebuilt release; build from source only if it's unavailable or
 # NOTCHGATE_FROM_SOURCE=1.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Package.swift" ]]; then
+# A clone means this script is a file on disk with the bundler next to it. Piped,
+# there is no file (BASH_SOURCE is empty), whatever the current directory holds.
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
+[[ -f "$SCRIPT_PATH" ]] && SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd || echo "")"
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Scripts/bundle.sh" ]]; then
     ROOT="$SCRIPT_DIR"
     UNINSTALL_HINT="./install.sh --uninstall"
 else
@@ -142,11 +184,23 @@ APP="$(installed_app)"
 [[ -n "$APP" ]] || fail "Installed app not found."
 
 # ── Connect to Claude Code ───────────────────────────────────────────────────
-step "Connecting to Claude Code"
-"$APP/Contents/MacOS/NotchGate" --setup
+# Not for an in-app update: the relaunched app brings the hooks and editor helper
+# that are installed up to date itself, and leaves alone what the user turned off.
+SETUP_FAILED=""
+if [[ "${NOTCHGATE_UPDATE:-}" != "1" ]]; then
+    step "Connecting to Claude Code"
+    # Not fatal here: the old app has already quit, so the new one must still launch.
+    "$APP/Contents/MacOS/NotchGate" --setup || SETUP_FAILED=1
+fi
 
 step "Launching"
 open "$APP"
+
+if [[ "${NOTCHGATE_UPDATE:-}" == "1" ]]; then
+    ok "NotchGate updated"
+    exit 0
+fi
+[[ -z "$SETUP_FAILED" ]] || fail "NotchGate is running, but setup did not finish (see above). Fix that, then use ✦ in the menu bar → Install, or run this installer again."
 
 echo
 bold "NotchGate is ready ✦"

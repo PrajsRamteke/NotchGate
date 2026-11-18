@@ -462,12 +462,7 @@ struct SpideyFigure: View {
             for index in 0..<3 {
                 let phase = (time * 0.45 + Double(index) / 3).truncatingRemainder(dividingBy: 1)
                 let point = CGPoint(x: head.x - 50 - phase * 12, y: head.y + 4 - phase * 30)
-                var snore = context
-                snore.opacity = sin(phase * .pi)
-                snore.draw(
-                    Text("z").font(.system(size: 9 + phase * 6, weight: .heavy, design: .rounded)).foregroundColor(Palette.silk),
-                    at: point
-                )
+                context.drawSnore(phase: phase, color: Palette.silk, at: point)
             }
         default:
             break

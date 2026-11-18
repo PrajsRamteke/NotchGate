@@ -61,6 +61,103 @@ struct RequestStoreTests {
         #expect(store.notice == nil)
     }
 
+    @Test func eachBlockedSessionKeepsItsOwnAlert() {
+        let store = RequestStore()
+        var alerted: [Notice] = []
+        store.onAlert = { alerted.append($0) }
+        let first = alert(session: "s1")
+        let second = alert(session: "s2")
+        store.post(first)
+        store.post(second)
+
+        // The newest shows; the older one is still waiting behind it.
+        #expect(alerted == [first, second])
+        #expect(store.notice == second)
+        #expect(store.isAlerting(for: "s1"))
+        #expect(store.isAlerting(for: "s2"))
+        #expect(store.waitingCount == 2)
+
+        // Answering the newer session brings the older alert back.
+        store.dismissCompletedTool(sessionID: "s2", toolName: "Bash", input: .object(["command": .string("git push")]))
+        #expect(store.notice == first)
+        #expect(!store.isAlerting(for: "s2"))
+        #expect(alerted.count == 2)
+
+        store.clearSession("s1")
+        #expect(store.notice == nil)
+        #expect(store.waitingCount == 0)
+    }
+
+    @Test func alertHiddenBehindANewerOneEndsWithItsOwnSession() {
+        let store = RequestStore()
+        let first = alert(session: "s1")
+        let second = alert(session: "s2")
+        store.post(first)
+        store.post(second)
+
+        // The hidden session's tool finishes: only its alert goes.
+        store.dismissCompletedTool(sessionID: "s1", toolName: "Bash", input: .object(["command": .string("git push")]))
+        #expect(store.notice == second)
+        #expect(!store.isAlerting(for: "s1"))
+
+        store.post(first)
+        store.clearSession("s2")
+        #expect(store.notice == first)
+        #expect(!store.isAlerting(for: "s2"))
+    }
+
+    @Test func dismissingAnAlertShowsTheNextOneStillWaiting() {
+        let store = RequestStore()
+        let first = alert(session: "s1")
+        let second = alert(session: "s2")
+        store.post(first)
+        store.post(second)
+
+        store.dismissNotice()
+        #expect(store.notice == first)
+        #expect(!store.isAlerting(for: "s2"))
+
+        // A dismissal aimed at a notice that is gone leaves the one on screen.
+        store.dismissNotice(second.id)
+        #expect(store.notice == first)
+        store.dismissNotice(first.id)
+        #expect(store.notice == nil)
+    }
+
+    @Test func sessionAlertingAgainReplacesItsOwnAlertOnly() {
+        let store = RequestStore()
+        let other = alert(session: "s2")
+        store.post(alert("Edit", session: "s1"))
+        store.post(other)
+        let newer = alert("Bash", session: "s1")
+        store.post(newer)
+
+        #expect(store.notice == newer)
+        #expect(store.waitingCount == 2)
+        store.clearSession("s1")
+        #expect(store.notice == other)
+    }
+
+    @Test func passingNoticeShowsAgainOnceNoAlertIsWaiting() {
+        let store = RequestStore()
+        let done = Notice(session: SessionInfo(id: "s3", cwd: "/tmp", claudePID: 3), title: "Done", message: nil, tone: .done)
+        store.post(alert(session: "s1"))
+        store.post(alert(session: "s2"))
+        store.post(done)
+        #expect(store.notice?.blocksClaude == true)
+
+        store.dismissNotice()
+        store.post(done)
+        #expect(store.notice?.blocksClaude == true)
+
+        store.dismissNotice()
+        #expect(store.notice == nil)
+        store.post(done)
+        #expect(store.notice == done)
+        store.clearSession("s3")
+        #expect(store.notice == nil)
+    }
+
     @Test func returningToTheSessionClearsItsAlert() {
         let store = RequestStore()
         store.post(alert())
@@ -105,6 +202,28 @@ struct RequestStoreTests {
         store.park(request.id)
         #expect(store.current == nil)
         #expect(try #require(store.composer(for: "s1")).id == request.id)
+    }
+
+    /// Hotkeys follow `hasPending`, so parking has to announce itself — but
+    /// not as an add or a removal, which would replay their sounds.
+    @Test func parkingAnnouncesItselfOnce() {
+        let store = RequestStore()
+        let request = composer()
+        store.enqueue(request, responder: Recorder())
+        var parkedIDs: [UUID] = []
+        var others = 0
+        store.onQueueChange = { change in
+            if case .parked(let parked) = change { parkedIDs.append(parked.id) } else { others += 1 }
+            // What the coordinator reads when it resyncs the hotkeys.
+            #expect(!store.hasPending)
+        }
+
+        store.park(request.id)
+        store.park(request.id)
+        store.park(UUID())
+
+        #expect(parkedIDs == [request.id])
+        #expect(others == 0)
     }
 
     @Test func newerComposerReplacesOlderOneAndStopKeepsIt() {

@@ -277,6 +277,73 @@ struct Bottle {
     }
 }
 
+// MARK: - Lettering
+
+/// A word as filled outlines instead of text. A canvas that draws text at a size or
+/// an angle that changes every frame makes the system rasterize and cache the font
+/// again for each one, and that cache is never trimmed (the sleepy "z" alone grew the
+/// app by megabytes a minute). An outline is a plain path: nothing is cached, and it
+/// stays crisp at any scale or tilt.
+struct Lettering: Sendable {
+    /// Top-left at the origin, y down.
+    let path: Path
+    /// The line's box, as `Text` would measure it.
+    let size: CGSize
+
+    init(_ string: String, size: CGFloat, weight: NSFont.Weight, design: NSFontDescriptor.SystemDesign) {
+        let system = NSFont.systemFont(ofSize: size, weight: weight)
+        let font = system.fontDescriptor.withDesign(design).flatMap { NSFont(descriptor: $0, size: size) } ?? system
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font]))
+        let outlines = CGMutablePath()
+        for run in CTLineGetGlyphRuns(line) as? [CTRun] ?? [] {
+            // The run's own font: a character the system font lacks comes from another one.
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            let runFont = attributes[kCTFontAttributeName] as! CTFont
+            let count = CTRunGetGlyphCount(run)
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, CFRange(), &glyphs)
+            CTRunGetPositions(run, CFRange(), &positions)
+            for (glyph, position) in zip(glyphs, positions) {
+                guard let outline = CTFontCreatePathForGlyph(runFont, glyph, nil) else { continue }
+                outlines.addPath(outline, transform: CGAffineTransform(translationX: position.x, y: position.y))
+            }
+        }
+        var ascent: CGFloat = 0, descent: CGFloat = 0
+        let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+        // Core Text draws upwards from the baseline; the canvas draws downwards from the top.
+        let glyphs = Path(outlines).applying(CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: ascent))
+        // The system draws text a little heavier than its outlines (font smoothing). Growing
+        // them by a hairline makes up for it; the amount is fitted to `Text` on a Retina display.
+        let gain = min(0.36, 0.037 * size)
+        path = glyphs.union(glyphs.strokedPath(StrokeStyle(lineWidth: gain, lineJoin: .round)))
+        // `Text` rounds its width up to a whole point before centring; do the same so words stay put.
+        self.size = CGSize(width: width.rounded(.up), height: ascent + descent)
+    }
+
+    /// The "z" floating off a sleeping buddy, at the middle of the sizes it is drawn at.
+    static let snore = Lettering("z", size: snoreSize, weight: .heavy, design: .rounded)
+    static let snoreSize: CGFloat = 12
+}
+
+extension GraphicsContext {
+    /// Like `draw(Text, at:anchor:)`. `scale` grows or shrinks it around `point`.
+    func draw(_ lettering: Lettering, color: Color, at point: CGPoint, anchor: UnitPoint = .center, scale: CGFloat = 1) {
+        var context = self
+        context.translateBy(x: point.x, y: point.y)
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -lettering.size.width * anchor.x, y: -lettering.size.height * anchor.y)
+        context.fill(lettering.path, with: .color(color))
+    }
+
+    /// One sleepy "z": fades in and out and grows from 9 to 15 pt as `phase` runs 0…1.
+    func drawSnore(phase: Double, color: Color, at point: CGPoint) {
+        var snore = self
+        snore.opacity = sin(phase * .pi)
+        snore.draw(Lettering.snore, color: color, at: point, scale: (9 + phase * 6) / Lettering.snoreSize)
+    }
+}
+
 // MARK: - Geometry
 
 extension CGPoint {

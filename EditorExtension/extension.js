@@ -29,6 +29,7 @@ function activate(context) {
     fs.mkdirSync(DIRECTORY, { recursive: true, mode: 0o700 });
     socketPath = path.join(DIRECTORY, `${process.pid}.sock`);
     removeQuietly(socketPath);
+    removeDeadSockets();
 
     server = net.createServer(onConnection);
     server.on('error', (error) => console.error('[NotchGate] bridge error:', error.message));
@@ -101,6 +102,26 @@ function shutdown() {
     server = undefined;
   }
   if (socketPath) removeQuietly(socketPath);
+}
+
+// A killed extension host never runs `deactivate`, so its socket stays behind and
+// NotchGate would count it as a window. Each window clears out the dead ones.
+function removeDeadSockets() {
+  let files;
+  try { files = fs.readdirSync(DIRECTORY); } catch (_) { return; }
+  for (const file of files) {
+    const match = /^(\d+)\.sock$/.exec(file);
+    if (match && !isAlive(Number(match[1]))) removeQuietly(path.join(DIRECTORY, file));
+  }
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM'; // Running, just not ours to signal.
+  }
 }
 
 function removeQuietly(file) {

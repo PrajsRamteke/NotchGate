@@ -240,9 +240,17 @@ final class VoiceDictation {
     private func deactivate() {
         cancelListening()
         monitor.stop()
+        // The settings may have gone away mid-recording, with nobody left to un-pause the keys.
+        monitor.isPaused = false
         prepareTask?.cancel()
         permissionWatch?.cancel()
         previewTask?.cancel()
+        previewTask = nil
+        finishTask?.cancel()
+        finishTask = nil
+        // A transcription cut short (a real one, or the preview's pretend one) has nobody
+        // left to end it.
+        if phase == .transcribing { show(.idle) }
         switchingTo = nil
         if case .loading = model { model = .unloaded }
     }
@@ -390,9 +398,13 @@ final class VoiceDictation {
         finishTask = Task { [weak self] in
             do {
                 let text = try await Self.withTimeout(limit) { try await session.finish() }
+                guard !Task.isCancelled else { return }
                 await self?.deliver(text)
             } catch {
                 let failure = error as? VoiceError ?? .recognitionFailed(error.localizedDescription)
+                // A recognizer left behind (it stalled, or Notch Voice was switched off) is told to stop.
+                if Task.isCancelled || failure == .timedOut { session.cancel() }
+                guard !Task.isCancelled else { return }
                 Log.voice.error("Transcription failed: \(failure.detail, privacy: .public)")
                 self?.show(.failed(failure))
                 // The model may have been removed from disk: get it again for next time.
@@ -434,7 +446,11 @@ final class VoiceDictation {
         guard !text.isEmpty else { return show(.nothingHeard) }
 
         lastTranscript = text
-        switch await TextInserter.insert(text) {
+        // Two dictations a moment apart: the first one's app reads the clipboard before
+        // the second goes on it. No wait at all otherwise.
+        await TextInserter.waitForLastPaste()
+        guard !Task.isCancelled else { return }
+        switch TextInserter.insert(text) {
         case .pasted:
             show(.inserted(words: text.split(whereSeparator: \.isWhitespace).count))
         case .copied(let reason):
@@ -526,18 +542,31 @@ final class VoiceDictation {
     /// Run via `swift run` there's no app bundle, and macOS refuses the microphone to it.
     static var isUnbundled: Bool { Bundle.main.bundleIdentifier == nil }
 
-    private static func withTimeout<T: Sendable>(
+    /// What `work` returns, or `VoiceError.timedOut` once `limit` has passed. Whichever
+    /// loses is left behind, not waited for: a recognizer that has stalled can't be made
+    /// to stop, and a task group would wait for it for ever.
+    static func withTimeout<T: Sendable>(
         _ limit: Duration, _ work: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await work() }
-            group.addTask {
-                try await Task.sleep(for: limit)
-                throw VoiceError.timedOut
+        let (outcome, finish) = AsyncThrowingStream<T, Error>.makeStream()
+        let worker = Task {
+            do {
+                finish.yield(try await work())
+                finish.finish()
+            } catch {
+                finish.finish(throwing: error)
             }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else { throw VoiceError.timedOut }
-            return result
         }
+        let timer = Task {
+            try? await Task.sleep(for: limit)
+            if !Task.isCancelled { finish.finish(throwing: VoiceError.timedOut) }
+        }
+        defer {
+            worker.cancel()
+            timer.cancel()
+        }
+        for try await result in outcome { return result }
+        // The stream only ends empty when the caller was cancelled.
+        throw CancellationError()
     }
 }

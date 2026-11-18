@@ -6,6 +6,7 @@ enum PromptDeliveryError: LocalizedError, Equatable {
     case emptyPrompt
     case tooLong(limit: Int)
     case sessionEnded
+    case notInForeground
     case awaitingAnswer(String)
     case unsupportedTerminal(String)
     case automationDenied(app: String)
@@ -24,6 +25,8 @@ enum PromptDeliveryError: LocalizedError, Equatable {
             return "That message is too long (over \(limit) characters)."
         case .sessionEnded:
             return "This Claude session has ended."
+        case .notInForeground:
+            return "Claude isn't in the foreground of its terminal. If you suspended it with Ctrl+Z, run `fg` there, then send again."
         case .awaitingAnswer(let reason):
             return "Claude is waiting for you (\(reason.lowercased())). Answer that first, then send your message."
         case .unsupportedTerminal(let name):

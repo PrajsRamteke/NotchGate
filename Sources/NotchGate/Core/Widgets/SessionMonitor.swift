@@ -25,7 +25,7 @@ final class SessionMonitor {
     /// The relay writes files; listing their dates is cheap.
     static let pollInterval: Duration = .seconds(5)
     /// Files of sessions that haven't reported for this long are deleted.
-    static let retention: TimeInterval = 24 * 3600
+    nonisolated static let retention: TimeInterval = 24 * 3600
 
     init(
         settings: AppSettings,
@@ -80,6 +80,28 @@ final class SessionMonitor {
     func showPreview(_ samples: [SessionSnapshot]) {
         isPreviewing = true
         snapshots = Dictionary(samples.map { ($0.sessionID, $0) }, uniquingKeysWith: { $1 })
+    }
+
+    /// Deletes session files past `retention`, in the background.
+    ///
+    /// The relay writes one per session while any status line widget is on,
+    /// but `reload()` only tidies up while this widget is: so this runs at
+    /// launch whichever widgets are enabled.
+    nonisolated static func purgeOld(in directory: URL = BridgeLocation.sessionsDirectory) {
+        Task.detached(priority: .utility) { sweep(directory) }
+    }
+
+    nonisolated static func sweep(_ directory: URL, now: Date = Date(), fileManager: FileManager = .default) {
+        let listed = (try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: .skipsHiddenFiles
+        )) ?? []
+        for file in listed where file.pathExtension == "json" {
+            guard let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  now.timeIntervalSince(modified) > retention else { continue }
+            try? fileManager.removeItem(at: file)
+        }
     }
 
     /// Picks up new and changed session files, and deletes ones past `retention`.

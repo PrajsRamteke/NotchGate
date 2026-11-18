@@ -71,14 +71,17 @@ final class VoiceKeyMonitor {
         detector.reset()
     }
 
-    private func handle(_ event: NSEvent) {
+    /// One event from the monitors (tests hand it events directly).
+    func handle(_ event: NSEvent) {
         guard !isPaused else { return }
         let action: HoldDetector.Action?
         switch event.type {
         case .flagsChanged:
             action = detector.modifiersChanged(to: ModifierKey.held(in: event.modifierFlags.rawValue))
         case .keyDown:
-            action = detector.keyPressed()
+            // The ⌘V that types the last dictation isn't the user pressing a key: it mustn't
+            // turn the next hold, already under way, into "a shortcut, not dictation".
+            action = TextInserter.isOwnPaste(event) ? nil : detector.keyPressed()
         default:
             action = detector.mousePressed()
         }

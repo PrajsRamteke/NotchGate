@@ -54,6 +54,46 @@ struct TransportTests {
         #expect(try client.receiveFrame(BridgeReply.self).decision == .continueSession(prompt: "go"))
     }
 
+    /// What a background reader ended up with.
+    private final class Outcome<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Result<Value, Error>?
+
+        var result: Result<Value, Error>? {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
+    @Test func frameLargerThanTheSocketBufferCrossesANonBlockingSocket() throws {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("ng-\(UUID().uuidString.prefix(8)).sock")
+        let listener = try UnixSocket.listen(at: url)
+        defer { listener.close(); unlink(url.path) }
+
+        let client = try UnixSocket.connect(to: url)
+        let server = try listener.accept()
+        server.setNonBlocking() // As the app does with every hook connection.
+
+        // An approved plan is echoed back whole; 1 MB is far past the 8 KB buffer.
+        let reply = BridgeReply(id: UUID(), decision: .continueSession(prompt: String(repeating: "plan ", count: 200_000)))
+        let received = Outcome<BridgeReply>()
+        let reading = DispatchGroup()
+        DispatchQueue.global().async(group: reading) {
+            // Let the writer fill the buffer before anything drains it.
+            Thread.sleep(forTimeInterval: 0.1)
+            received.result = Result { try client.receiveFrame(BridgeReply.self) }
+        }
+
+        let sent = Result { try server.sendFrame(reply) }
+        server.close() // Ends the reader if the frame was cut short.
+        reading.wait()
+        client.close()
+
+        try sent.get()
+        #expect(try received.result?.get() == reply)
+    }
+
     @Test func unknownEventsDecodeAndDoNotBlock() throws {
         let event = try JSONDecoder().decode(HookEvent.self, from: Data(#""SomeFutureEvent""#.utf8))
         #expect(event.rawValue == "SomeFutureEvent")

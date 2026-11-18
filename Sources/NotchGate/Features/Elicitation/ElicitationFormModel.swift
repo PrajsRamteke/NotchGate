@@ -19,11 +19,17 @@ final class ElicitationFormModel {
             case (_, .string(let value)?):
                 text[field.id] = value
             case (_, .number(let value)?):
-                text[field.id] = field.kind == .integer ? String(Int(value)) : String(value)
+                text[field.id] = field.kind == .integer ? Self.integerText(value) : String(value)
             default:
                 text[field.id] = ""
             }
         }
+    }
+
+    /// An integer default as field text. One that doesn't fit `Int` (a server
+    /// can send `1e19`) could never be submitted, so the field starts empty.
+    private static func integerText(_ value: Double) -> String {
+        Int(exactly: value.rounded(.towardZero)).map { String($0) } ?? ""
     }
 
     var isURLMode: Bool { prompt.url != nil && prompt.fields.isEmpty }
@@ -56,7 +62,8 @@ final class ElicitationFormModel {
         case .text: return .string(raw)
         case .choice(let options): return options.contains(raw) ? .string(raw) : nil
         case .integer: return Int(raw).map { .number(Double($0)) }
-        case .number: return Double(raw).map(JSONValue.number)
+        // "nan" and "inf" parse as numbers but have no JSON form: the reply would be lost.
+        case .number: return Double(raw).flatMap { $0.isFinite ? .number($0) : nil }
         case .boolean: return nil
         }
     }

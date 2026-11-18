@@ -49,7 +49,7 @@ The installer downloads the ready-built app from the
 (a few seconds; if that's unavailable it builds from source instead), puts it in
 `/Applications`, connects it to Claude Code (backing up `~/.claude/settings.json`
 first), installs a small helper in Cursor / VS Code if you have them, and turns
-on launch at login. Running it again simply updates NotchGate.
+on launch at login. Running it again updates NotchGate and repeats that setup.
 
 ---
 
@@ -163,13 +163,16 @@ header to open or close it, and a switch under **✦ → Widgets**.
 
 | Widget | Shows |
 | --- | --- |
-| **Usage** (gauge) | Your plan's 5-hour and weekly limits, with when each resets. Needs a Pro or Max plan. |
+| **Usage** (gauge) | Your plan's 5-hour and weekly limits, plus any per-model weekly limit (such as Fable), with when each resets. Needs a Pro or Max plan. |
 | **Session** (cpu) | Model, context window fill, cost and git branch. With several sessions running, a line for each plus their total cost. |
 | **Tool activity** (hammer) | Bash, Edit, Read, Search, Web, Agents and MCP calls as a split bar with counts, and a heat strip of the last hour. Chips switch between all sessions and one. |
 | **Resume** (clock) | Recent sessions that aren't running, each one click from `claude --resume` in a new Terminal window, plus **New session** in a recent project or any folder. |
 
 Usage and Session read Claude Code's status line through a small relay; your
-own status line keeps showing exactly as before.
+own status line keeps showing exactly as before. The per-model limit isn't in
+the status line, so NotchGate asks Claude Code for it (`claude -p`, with no
+prompt and no tokens used) at launch and when the Usage card opens, at most
+every 3 minutes.
 
 ---
 
@@ -320,7 +323,10 @@ Optional notch features unrelated to Claude. Turn them on or off under **✦ →
 
 NotchGate checks GitHub for updates. When one is available, the ✦ icon gets a
 dot and the menu shows **Update available**. Click **Update**: it downloads the new
-build and relaunches itself in a few seconds. You can also re-run the install command.
+build and relaunches itself in a few seconds. Your choices stay as they are: an
+update doesn't turn launch at login, the hooks or the editor helper back on if
+you switched them off. You can also re-run the install command, which sets all
+three up again.
 
 Every push to `main` is built by [`.github/workflows/release.yml`](.github/workflows/release.yml)
 into a universal `NotchGate.zip` on the rolling `latest` release; the app only
@@ -334,6 +340,12 @@ curl -fsSL https://raw.githubusercontent.com/PrajsRamteke/NotchGate/main/install
 
 This removes the app, its Claude Code hooks, the status line relay (your own
 status line is put back) and the login item.
+
+The app removes its own hooks, so run this while NotchGate is still in
+`/Applications`. If you already moved it to the Trash and
+`~/.claude/settings.json` still points at NotchGate's hook, the script stops,
+leaves `~/.notchgate` in place so Claude Code keeps working, and tells you how
+to finish.
 
 ## Privacy
 

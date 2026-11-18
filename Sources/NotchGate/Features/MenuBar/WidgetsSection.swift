@@ -14,7 +14,7 @@ struct WidgetsSection: View {
             SettingsGroup {
                 SettingRow(
                     "Usage",
-                    info: "Your **5-hour** and **weekly** plan limits, and when they reset. Needs a Pro or Max plan.\n\nRead from Claude Code's status line; your own status line keeps working.",
+                    info: "Your **5-hour** and **weekly** plan limits, plus any **per-model** weekly limit, and when they reset. Needs a Pro or Max plan.\n\nRead from Claude Code's status line; your own status line keeps working. The per-model limit comes from Claude Code itself, when the card opens.",
                     isOn: Binding(get: { settings.usageWidget }, set: { [usage] in usage.setEnabled($0) })
                 )
                 if settings.usageWidget {
@@ -105,8 +105,10 @@ struct WidgetsSection: View {
         let now = Date()
         let fiveHour = UsageGauge.fiveHour(snapshot, now: now)
         let weekly = UsageGauge.weekly(snapshot, now: now)
+        let models = snapshot.models.filter { !$0.hasReset(at: now) }
+            .map { " · \($0.name) \(Int($0.usedPercentage.rounded()))%" }
         let updated = UsageGauge.updatedPhrase(snapshot.updatedAt, now: now)
-        return ("5h \(fiveHour.percent)% · week \(weekly.percent)% · \(updated.lowercased())", .normal)
+        return ("5h \(fiveHour.percent)% · week \(weekly.percent)%\(models.joined()) · \(updated.lowercased())", .normal)
     }
 }
 

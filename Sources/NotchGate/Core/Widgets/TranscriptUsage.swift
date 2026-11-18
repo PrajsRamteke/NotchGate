@@ -52,7 +52,8 @@ struct TranscriptUsage: Sendable {
         self.isSubagent = isSubagent
     }
 
-    /// Lines longer than this hold tool output or images, never a typed prompt.
+    /// Lines longer than this hold tool output or images. A typed prompt only
+    /// gets this long by carrying a pasted image, which is cut out before decoding.
     static let maxPromptLineBytes = 64 * 1024
     static let editTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
 
@@ -60,12 +61,25 @@ struct TranscriptUsage: Sendable {
     private static let userMarker = Array(#""type":"user""#.utf8)
     /// User lines carrying tool output, never something typed.
     private static let toolResultMarker = Array(#""tool_use_id""#.utf8)
+    private static let imageMarker = Array(#""type":"image""#.utf8)
+    /// Opens an image's base64, which sits inline in the line.
+    private static let imageDataMarker = Array(#""data":""#.utf8)
 
     // MARK: Reading
 
+    /// Bytes read from a transcript at a time.
+    static let chunkBytes = 1024 * 1024
+
     /// Reads the lines added since `previous` was read, or the whole file when
     /// it's new, shrank or was replaced.
-    static func read(_ url: URL, size: UInt64, modified: Date, previous: TranscriptUsage?, sessionID: String, isSubagent: Bool) -> TranscriptUsage {
+    ///
+    /// Read in chunks, not mapped: Claude Code sometimes cuts the end off a
+    /// live transcript, and touching a mapped page past the new end would
+    /// crash the app. Chunks also keep a first scan from holding whole files.
+    static func read(
+        _ url: URL, size: UInt64, modified: Date, previous: TranscriptUsage?, sessionID: String, isSubagent: Bool,
+        chunkBytes: Int = chunkBytes
+    ) -> TranscriptUsage {
         var usage: TranscriptUsage
         if let previous, size >= previous.readOffset, modified >= previous.modified {
             usage = previous
@@ -74,13 +88,47 @@ struct TranscriptUsage: Sendable {
         }
         usage.size = size
         usage.modified = modified
-        // Mapped, not copied: only the lines that matter are ever copied out.
-        guard size > usage.readOffset, let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return usage }
-        let unread = data.dropFirst(Int(usage.readOffset))
-        // A last line without its newline is still being written; it's read next time.
-        guard let lastNewline = unread.lastIndex(of: newline) else { return usage }
-        usage.ingest(Data(unread[unread.startIndex..<lastNewline]))
-        usage.readOffset = UInt64(lastNewline + 1)
+        guard size > usage.readOffset else { return usage }
+        let descriptor = open(url.path, O_RDONLY)
+        guard descriptor >= 0 else { return usage }
+        defer { close(descriptor) }
+        let chunk = UnsafeMutableRawBufferPointer.allocate(byteCount: max(1, chunkBytes), alignment: 1)
+        defer { chunk.deallocate() }
+        guard let base = UnsafeRawPointer(chunk.baseAddress) else { return usage }
+
+        var position = off_t(usage.readOffset)
+        // The start of a line whose end is in a later chunk.
+        var unfinished = Data()
+        while true {
+            let count = pread(descriptor, chunk.baseAddress, chunk.count, position)
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { break }
+            position += off_t(count)
+            // Decoding leaves autoreleased objects behind; without a pool they
+            // would pile up until the whole scan is over.
+            autoreleasepool {
+                var start = 0
+                if !unfinished.isEmpty {
+                    guard let lineBreak = memchr(base, Int32(newline), count) else {
+                        unfinished.append(Data(bytes: base, count: count))
+                        return
+                    }
+                    start = base.distance(to: UnsafeRawPointer(lineBreak)) + 1
+                    unfinished.append(Data(bytes: base, count: start - 1))
+                    usage.ingest(unfinished)
+                    usage.readOffset += UInt64(unfinished.count + 1)
+                    unfinished = Data()
+                }
+                while start < count, let lineBreak = memchr(base + start, Int32(newline), count - start) {
+                    let end = base.distance(to: UnsafeRawPointer(lineBreak))
+                    if end > start { usage.ingestLine(base + start, count: end - start) }
+                    usage.readOffset += UInt64(end + 1 - start)
+                    start = end + 1
+                }
+                if start < count { unfinished = Data(bytes: base + start, count: count - start) }
+            }
+        }
+        // What's left has no newline yet: it's still being written, and is read next time.
         return usage
     }
 
@@ -109,9 +157,41 @@ struct TranscriptUsage: Sendable {
         }
         // The marker can also sit inside a message's text, so the decoded type decides.
         if contains(Self.assistantMarker), ingestReply(Data(bytes: bytes, count: count)) { return }
-        guard count <= Self.maxPromptLineBytes, contains(Self.userMarker),
-              !contains(Self.toolResultMarker) else { return }
-        ingestPrompt(Data(bytes: bytes, count: count))
+        guard contains(Self.userMarker), !contains(Self.toolResultMarker) else { return }
+        if count <= Self.maxPromptLineBytes {
+            ingestPrompt(Data(bytes: bytes, count: count))
+        } else if contains(Self.imageMarker), let line = Self.withoutImageData(bytes, count: count) {
+            ingestPrompt(line)
+        }
+    }
+
+    /// A line with the base64 of its images cut out, so a prompt that carries
+    /// megabytes of image decodes as cheaply as any other. `nil` if what's
+    /// left is still too long to be a prompt.
+    private static func withoutImageData(_ bytes: UnsafeRawPointer, count: Int) -> Data? {
+        var line = Data()
+        var copied = 0
+        // Copies the line up to `end`, unless that makes it too long.
+        func keep(upTo end: Int) -> Bool {
+            guard line.count + end - copied <= maxPromptLineBytes else { return false }
+            line.append(Data(bytes: bytes + copied, count: end - copied))
+            return true
+        }
+        var position = 0
+        while let marker = imageDataMarker.withUnsafeBytes({
+            memmem(bytes + position, count - position, $0.baseAddress, imageDataMarker.count)
+        }) {
+            let valueStart = bytes.distance(to: UnsafeRawPointer(marker)) + imageDataMarker.count
+            // Base64 has no quotes or escapes, so the value runs to the next quote.
+            guard let quote = memchr(bytes + valueStart, Int32(UInt8(ascii: "\"")), count - valueStart) else { break }
+            let valueEnd = bytes.distance(to: UnsafeRawPointer(quote))
+            position = valueEnd
+            // An escaped quote: some other string, left as it is.
+            if valueEnd > valueStart, bytes.load(fromByteOffset: valueEnd - 1, as: UInt8.self) == UInt8(ascii: "\\") { continue }
+            guard keep(upTo: valueStart) else { return nil }
+            copied = valueEnd
+        }
+        return keep(upTo: count) ? line : nil
     }
 
     // MARK: Lines
@@ -162,7 +242,9 @@ struct TranscriptUsage: Sendable {
         guard let entry = try? JSONDecoder().decode(JSONValue.self, from: line),
               entry["type"]?.stringValue == "user",
               entry["isSidechain"]?.boolValue != true,
-              SessionHistory.promptText(entry) != nil,
+              let text = SessionHistory.promptText(entry),
+              // Claude Code's note that a turn was cut short, not something typed.
+              !text.hasPrefix(SessionTranscript.interruptionPrefix),
               let time = entry["timestamp"]?.stringValue.flatMap(Self.date)
         else { return }
         let key = entry["uuid"]?.stringValue ?? "\(sessionID):\(time.timeIntervalSince1970)"

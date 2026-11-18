@@ -36,6 +36,9 @@ final class WaterReminder {
     private(set) var reminderCount = 0
     /// No keyboard or mouse input for a while: the bot naps instead of nagging.
     private(set) var isUserAway = false
+    /// The reminder has hung there unanswered for a while (or since the user came
+    /// back): the bot keeps asking, but moves at a fraction of the frame rate.
+    private(set) var hasWaitedLong = false
     /// Who's hanging from the notch this time; picked from `settings.waterTheme` on each reminder.
     private(set) var character: WaterCharacter = .robot
     /// Dropped in from the Extras ▶ button: a demo that leaves today's count
@@ -48,9 +51,13 @@ final class WaterReminder {
     @ObservationIgnored private var generator: any RandomNumberGenerator
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var exit: Task<Void, Never>?
+    /// When the long wait started counting: the reminder appearing, or the user returning.
+    @ObservationIgnored private var waitingSince: Date?
 
     /// Reminders wait while nobody's at the Mac; there's no one to drink.
     static let awayAfter: TimeInterval = 120
+    /// An ignored reminder animates in full this long, then slows down (see `WaterBotView.frameInterval`).
+    static let longWait: TimeInterval = 180
     static let tickInterval: Duration = .seconds(5)
     /// Sip, cheer, then climb back into the notch.
     static let celebration: Duration = .milliseconds(2600)
@@ -95,7 +102,13 @@ final class WaterReminder {
     func tick() {
         rollOverDayIfNeeded()
         let away = idleSeconds() >= Self.awayAfter
-        if away != isUserAway { isUserAway = away }
+        if away != isUserAway {
+            isUserAway = away
+            // Back at the Mac: the bot is lively again for a while.
+            if !away, state == .asking { waitingSince = now() }
+        }
+        let waitedLong = state == .asking && waitingSince.map { now().timeIntervalSince($0) >= Self.longWait } == true
+        if waitedLong != hasWaitedLong { hasWaitedLong = waitedLong }
         guard settings.waterReminder, state == .away, !isUserAway,
               let next = nextReminder, now() >= next else { return }
         remind()
@@ -131,6 +144,8 @@ final class WaterReminder {
         reminderCount += 1
         character = settings.waterTheme.pick(using: &generator)
         askedAt = now()
+        waitingSince = askedAt
+        hasWaitedLong = false
         isPreview = false
         state = .asking
         if settings.playSound { SoundPlayer.play(.water, volume: 0.3) }
@@ -149,6 +164,8 @@ final class WaterReminder {
             reminderCount += 1
             character = settings.waterTheme.pick(using: &generator)
             askedAt = now()
+            waitingSince = askedAt
+            hasWaitedLong = false
         case .drinking, .snoozing:
             break
         }

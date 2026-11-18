@@ -24,11 +24,7 @@ enum Updater {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
         process.arguments = ["-c", "set -o pipefail; curl -fsSL '\(UpdateSource.installerURL)' | bash"]
-        // Drop installer overrides (NOTCHGATE_RELEASE_URL, …) this app may have inherited from
-        // whatever launched it: an in-app update always installs the official release.
-        var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("NOTCHGATE_") }
-        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        process.environment = environment
+        process.environment = installerEnvironment(inherited: ProcessInfo.processInfo.environment)
         process.standardOutput = log
         process.standardError = log
         process.terminationHandler = { finished in
@@ -37,6 +33,18 @@ enum Updater {
         }
         try process.run()
         Log.app.info("Update started; log at \(logURL.path, privacy: .public)")
+    }
+
+    /// What the installer runs with.
+    static func installerEnvironment(inherited: [String: String]) -> [String: String] {
+        // Drop installer overrides (NOTCHGATE_RELEASE_URL, …) this app may have inherited from
+        // whatever launched it: an in-app update always installs the official release.
+        var environment = inherited.filter { !$0.key.hasPrefix("NOTCHGATE_") }
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        // Swap the app and relaunch only: first-install setup would turn hooks, the editor
+        // helper and launch at login back on for someone who switched them off.
+        environment["NOTCHGATE_UPDATE"] = "1"
+        return environment
     }
 
     static func revealLog() {

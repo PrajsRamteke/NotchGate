@@ -25,7 +25,11 @@ struct WaterBotView: View {
     private enum Part { case figure, bubble, tray }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 60)) { context in
+        let interval = Self.frameInterval(
+            state: water.state, isHovered: isHovered,
+            isUserAway: water.isUserAway, hasWaitedLong: water.hasWaitedLong
+        )
+        return TimelineView(.animation(minimumInterval: interval ?? Self.fullRate, paused: interval == nil)) { context in
             stage(at: context.date)
         }
         .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
@@ -33,6 +37,19 @@ struct WaterBotView: View {
             onHitAreaChange(parts.values.reduce(CGRect.null) { $0.union($1) })
         }
         .onDisappear { onHitAreaChange(.zero) }
+    }
+
+    private static let fullRate: TimeInterval = 1.0 / 60
+    private static let waitingRate: TimeInterval = 1.0 / 10
+
+    /// Seconds between redraws of the stage; nil holds it still. Full rate whenever
+    /// it's being watched: dropping in, under the cursor, sipping, climbing back.
+    /// Nothing while nobody's at the Mac (a reminder can hang there for hours), and
+    /// a fraction of the rate once it has been ignored for a long time.
+    static func frameInterval(state: WaterReminder.State, isHovered: Bool, isUserAway: Bool, hasWaitedLong: Bool) -> TimeInterval? {
+        guard state == .asking, !isHovered else { return fullRate }
+        if isUserAway { return nil }
+        return hasWaitedLong ? waitingRate : fullRate
     }
 
     private func stage(at date: Date) -> some View {

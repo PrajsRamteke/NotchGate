@@ -60,7 +60,8 @@ struct IslandStatusBar: View {
     @ViewBuilder
     private var trailingWing: some View {
         if model.store.hasPending {
-            PendingBadge(count: model.store.pendingCount)
+            // Alerts hidden behind the card count too, so nothing waits unseen.
+            PendingBadge(count: model.store.waitingCount)
         } else if let notice = model.store.notice {
             Image(systemName: notice.tone.symbol)
                 .font(.system(size: 12, weight: .semibold))

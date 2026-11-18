@@ -5,11 +5,15 @@ import Observation
 /// Backs the Usage widget: keeps the status line relay installed while the
 /// widget is on, and picks up the plan limits it saves.
 ///
-/// Claude Code only reports limits to the status line, and only for Pro and
-/// Max plans, so the numbers are as fresh as the last reply in any session.
+/// Claude Code reports the 5-hour and weekly limits to the status line, only
+/// for Pro and Max plans, so those are as fresh as the last reply in any
+/// session. The per-model weekly limits aren't in the status line; for those
+/// the monitor asks Claude Code itself (`UsageProbe`) when the app starts and
+/// each time the card is shown, at most every `probeInterval`, never on a timer.
 @MainActor
 @Observable
 final class UsageMonitor {
+    /// What the card shows: the relay's reading and the probe's, whichever is newer.
     private(set) var snapshot: UsageSnapshot?
     /// Why the relay couldn't be installed, shown in the menu bar.
     private(set) var setupError: String?
@@ -22,18 +26,31 @@ final class UsageMonitor {
     @ObservationIgnored private let snapshotURL: URL
     @ObservationIgnored private var poller: Task<Void, Never>?
     @ObservationIgnored private var lastModified: Date?
+    /// The relay's file as last read.
+    @ObservationIgnored private var relayed: UsageSnapshot?
+    @ObservationIgnored private let probe: UsageProbe
+    /// The probe's last answer. Never written to the relay's file, which the
+    /// relay rewrites on every status line update.
+    @ObservationIgnored private var probed: UsageSnapshot?
+    @ObservationIgnored private var lastProbe: Date?
+    @ObservationIgnored private var probing: Task<Void, Never>?
 
     /// The relay writes a file; checking its date is cheap.
     static let pollInterval: Duration = .seconds(5)
+    /// A probe starts `claude` and calls an endpoint that rate-limits; ones
+    /// closer together than this are skipped.
+    static let probeInterval: TimeInterval = 3 * 60
 
     init(
         settings: AppSettings,
         installer: StatusLineInstaller = StatusLineInstaller(),
-        snapshotURL: URL = BridgeLocation.usageURL
+        snapshotURL: URL = BridgeLocation.usageURL,
+        probe: UsageProbe = .live
     ) {
         self.settings = settings
         self.installer = installer
         self.snapshotURL = snapshotURL
+        self.probe = probe
     }
 
     var isEnabled: Bool { settings.usageWidget || isPreviewing }
@@ -42,6 +59,7 @@ final class UsageMonitor {
         guard isEnabled else { return }
         installRelay()
         startPolling()
+        refreshLimits()
     }
 
     /// Stops watching; the relay stays so the numbers keep coming while the app is closed.
@@ -75,13 +93,42 @@ final class UsageMonitor {
     /// Reads the snapshot again if the relay has written a new one.
     func reload() {
         let modified = (try? FileManager.default.attributesOfItem(atPath: snapshotURL.path))?[.modificationDate] as? Date
-        guard modified != lastModified || snapshot == nil else { return }
+        guard modified != lastModified || relayed == nil else { return }
         lastModified = modified
-        let loaded = UsageSnapshot.load(from: snapshotURL)
-        if loaded != snapshot { snapshot = loaded }
+        relayed = UsageSnapshot.load(from: snapshotURL)
+        merge()
+    }
+
+    /// Asks Claude Code for the limits, the per-model ones included, unless
+    /// that happened in the last few minutes or is happening now. Quiet when
+    /// it fails: the card keeps what it has.
+    ///
+    /// - Returns: The probe it started, for tests to wait on; `nil` when it started none.
+    @discardableResult
+    func refreshLimits(now: Date = Date()) -> Task<Void, Never>? {
+        guard settings.usageWidget, !isPreviewing, probing == nil else { return nil }
+        if let lastProbe, now.timeIntervalSince(lastProbe) < Self.probeInterval { return nil }
+        lastProbe = now
+
+        let task = Task { [weak self, probe] in
+            let answer = await probe.snapshot(now: now)
+            guard let self else { return }
+            probing = nil
+            // No answer (no `claude`, no plan, a timeout): keep the last one.
+            guard let answer else { return }
+            probed = answer
+            merge()
+        }
+        probing = task
+        return task
     }
 
     // MARK: Private
+
+    private func merge() {
+        let merged = UsageSnapshot.merging(relay: relayed, probe: probed)
+        if merged != snapshot { snapshot = merged }
+    }
 
     private func installRelay() {
         do {
@@ -105,6 +152,18 @@ final class UsageMonitor {
     }
 }
 
+extension UsageSnapshot {
+    /// The relay's reading and the probe's as one: the newer one's 5-hour and
+    /// weekly limits, and the probe's per-model limits either way, since only
+    /// the probe has them.
+    static func merging(relay: UsageSnapshot?, probe: UsageSnapshot?) -> UsageSnapshot? {
+        guard let probe else { return relay }
+        guard var merged = relay, merged.updatedAt > probe.updatedAt else { return probe }
+        merged.models = probe.models
+        return merged
+    }
+}
+
 /// One limit as the widget shows it: rounded percentage, severity and a
 /// short reset phrase.
 struct UsageGauge: Equatable {
@@ -119,19 +178,24 @@ struct UsageGauge: Equatable {
     let resetText: String
 
     init(title: String, window: UsageSnapshot.Window?, now: Date) {
-        self.title = title
         // Claude Code drops a window once it resets; a stale snapshot may still have it.
         guard let window, !window.hasReset(at: now) else {
-            percent = 0
-            fraction = 0
-            level = .normal
-            resetText = "Fresh window"
+            self.init(title: title, usedPercentage: 0, resetText: "Fresh window")
             return
         }
-        percent = Int(window.usedPercentage.rounded())
-        fraction = window.usedPercentage / 100
-        level = window.usedPercentage >= 90 ? .critical : window.usedPercentage >= 75 ? .high : .normal
-        resetText = Self.resetPhrase(until: window.resetsAt, now: now)
+        self.init(
+            title: title,
+            usedPercentage: window.usedPercentage,
+            resetText: Self.resetPhrase(until: window.resetsAt, now: now)
+        )
+    }
+
+    private init(title: String, usedPercentage: Double, resetText: String) {
+        self.title = title
+        percent = Int(usedPercentage.rounded())
+        fraction = usedPercentage / 100
+        level = usedPercentage >= 90 ? .critical : usedPercentage >= 75 ? .high : .normal
+        self.resetText = resetText
     }
 
     static func fiveHour(_ snapshot: UsageSnapshot, now: Date) -> UsageGauge {
@@ -140,6 +204,22 @@ struct UsageGauge: Equatable {
 
     static func weekly(_ snapshot: UsageSnapshot, now: Date) -> UsageGauge {
         UsageGauge(title: "Weekly limit", window: snapshot.sevenDay, now: now)
+    }
+
+    /// One gauge per per-model weekly limit, e.g. "Fable weekly". A window
+    /// past its reset is left out: unlike the two plan limits, nothing says
+    /// the model still has a limit of its own.
+    static func models(_ snapshot: UsageSnapshot, now: Date) -> [UsageGauge] {
+        snapshot.models.filter { !$0.hasReset(at: now) }.map { model in
+            guard let resetsAt = model.resetsAt else {
+                return UsageGauge(title: "\(model.name) weekly", usedPercentage: model.usedPercentage, resetText: "Resets weekly")
+            }
+            return UsageGauge(
+                title: "\(model.name) weekly",
+                window: .init(usedPercentage: model.usedPercentage, resetsAt: resetsAt),
+                now: now
+            )
+        }
     }
 
     /// "Resets in 42m", "Resets in 3h 12m", or "Resets Tue 9:00 AM" when it's a day or more away.
