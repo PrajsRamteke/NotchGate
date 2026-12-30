@@ -266,37 +266,23 @@ enum SnapshotRenderer {
         voiceDefaults.removePersistentDomain(forName: "snapshot-voice")
         let voiceSettings = AppSettings(defaults: voiceDefaults)
         voiceSettings.voiceEnabled = true
-        // An empty models folder, so the snapshot never shows (or touches) the user's downloads.
+        // A models folder of its own, so the snapshot never shows (or touches) the user's downloads.
         let modelsFolder = FileManager.default.temporaryDirectory.appendingPathComponent("snapshot-speech-models", isDirectory: true)
-        renderMenu(
-            VoiceSection(settings: voiceSettings, voice: VoiceDictation(settings: voiceSettings, models: SpeechModelStore(folder: modelsFolder))).padding(16),
-            to: directory.appendingPathComponent("menu-voice.png")
-        )
-        // Whistle downloaded and typing (its files sparse, so nothing is really written),
-        // Shruti part-way through its download.
+        // English on its way, French and German there from before (sparse files, so nothing is really written).
+        voiceSettings.voiceLanguage = "en"
         let models = SpeechModelStore(folder: modelsFolder)
-        for file in SpeechModel.whistle.files {
-            let url = models.folder(for: .whistle).appendingPathComponent(file.path)
+        let unused = VoiceLanguage.resolve("fr").model
+        for file in unused.files {
+            let url = models.folder(for: unused).appendingPathComponent(file.path)
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             FileManager.default.createFile(atPath: url.path, contents: nil)
             try? FileHandle(forWritingTo: url).truncate(atOffset: UInt64(file.size))
         }
         models.refresh()
-        models.showPreview(.downloading(progress: 0.43), for: .shruti)
-        voiceSettings.voiceModel = SpeechModel.whistle.id
         renderMenu(
             VoiceSection(settings: voiceSettings, voice: VoiceDictation(settings: voiceSettings, models: models)).padding(16),
-            to: directory.appendingPathComponent("menu-voice-models.png")
+            to: directory.appendingPathComponent("menu-voice.png")
         )
-        // The pointer resting on Shruti's row: who it suits.
-        renderMenu(
-            VoiceSection(settings: voiceSettings, voice: VoiceDictation(settings: voiceSettings, models: models))
-                .padding(16)
-                .infoTipHost()
-                .environment(\.infoTipPreview, SpeechModelRow.whyPreview(.shruti)),
-            to: directory.appendingPathComponent("menu-voice-why.png")
-        )
-        voiceSettings.voiceModel = SpeechModel.appleID
         try? FileManager.default.removeItem(at: modelsFolder)
         let coordinator = AppCoordinator()
         coordinator.updates.showPreview(UpdateInfo(latestSHA: "abc1234", commits: [

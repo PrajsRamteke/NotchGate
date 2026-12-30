@@ -31,8 +31,11 @@ let package = Package(
         // The menu-bar app that renders the notch island.
         .executableTarget(
             name: "NotchGate",
-            dependencies: ["NotchGateKit"]
+            dependencies: ["NotchGateKit", "TinyASR"]
         ),
+
+        // Notch Voice's speech engine, prebuilt (see Scripts/build-tinyasr.sh).
+        .binaryTarget(name: "TinyASR", path: "Vendor/TinyASR.xcframework"),
 
         .testTarget(name: "NotchGateKitTests", dependencies: ["NotchGateKit"]),
         .testTarget(name: "NotchGateTests", dependencies: ["NotchGate", "NotchGateKit"]),

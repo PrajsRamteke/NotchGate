@@ -1,64 +1,90 @@
-import Compression
+@preconcurrency import AVFoundation
 import Foundation
 import Testing
 @testable import NotchGate
 
 @Suite("Speech model catalog")
 struct SpeechModelCatalogTests {
-    @Test func applesIsBuiltInAndTheRestGoSmallestFirst() {
-        #expect(SpeechModel.catalog.first == .apple)
-        #expect(SpeechModel.catalog.map(\.id) == ["apple", "whistle", "shruti"])
-        let sizes = SpeechModel.catalog.map(\.downloadSize)
-        #expect(sizes == sizes.sorted())
-        #expect(SpeechModel.apple.isBuiltIn)
-        #expect(Set(SpeechModel.catalog.map(\.id)).count == SpeechModel.catalog.count)
-        #expect(SpeechModel.withID("shruti") == .shruti)
-        #expect(SpeechModel.withID("underdog-bark-3.0") == nil)
-        #expect(SpeechModel.withID("nope") == nil)
-    }
-
     @Test func everyDownloadIsPinnedToACommitAndChecksummed() {
-        for model in SpeechModel.catalog where !model.isBuiltIn {
+        for model in SpeechModel.catalog {
             for file in model.files {
                 #expect(file.url.scheme == "https")
                 #expect(file.url.host == "huggingface.co")
                 // resolve/<40-hex commit>/…, so the checksums can't go stale.
                 #expect(file.url.path.contains(/\/resolve\/[0-9a-f]{40}\//))
                 #expect(file.sha256.wholeMatch(of: /[0-9a-f]{64}/) != nil)
-                #expect(file.size > 0)
             }
-            #expect(Set(model.files.map(\.path)).count == model.files.count)
+            #expect(model.files.map(\.path) == [SpeechModel.recognizerFile, SpeechModel.speechDetectorFile])
+            #expect((30_000_000...42_000_000).contains(model.downloadSize))
         }
     }
 
-    @Test func downloadSizesMatchTheModelCards() {
-        // whistle.cact (16.9 MB) plus the engine wheel.
-        #expect((17_000_000...18_000_000).contains(SpeechModel.whistle.downloadSize))
-        // shruti.cact (29.5 MB) plus the same engine wheel.
-        #expect((30_000_000...30_200_000).contains(SpeechModel.shruti.downloadSize))
-        #expect(SpeechModel.shruti.files.last == SpeechModel.whistle.files.last)
-    }
-
-    @Test func eachModelOffersItsOwnLanguages() {
-        #expect(SpeechModel.whistle.languages.map(\.id) == ["", "en", "de", "fr", "es", "it", "nl", "pl"])
-        #expect(SpeechModel.shruti.languages.map(\.id) == ["", "hi", "en"])
-        #expect(SpeechModel.apple.languages.map(\.id) == VoiceLanguage.options.map(\.id))
+    @Test func everyLanguageIsOfferedOnce() {
+        #expect(Set(SpeechModel.catalog.map(\.id)).count == SpeechModel.catalog.count)
+        #expect(Set(VoiceLanguage.all.map(\.id)).count == VoiceLanguage.all.count)
+        #expect(Set(VoiceLanguage.all.map(\.title)).count == VoiceLanguage.all.count)
+        for language in VoiceLanguage.all { #expect(language.model.languages.contains(language)) }
     }
 }
 
-@Suite("Speech model choice")
-@MainActor
-struct SpeechModelChoiceTests {
-    private func makeDefaults() -> UserDefaults {
-        UserDefaults(suiteName: "voice-models-\(UUID())") ?? .standard
+@Suite("Notch Voice language")
+struct VoiceLanguageTests {
+    @Test func startsWithTheMacsLanguage() {
+        func resolved(_ mac: String) -> String { VoiceLanguage.resolve("", current: Locale(identifier: mac)).id }
+        #expect(resolved("en_IN") == "en")
+        #expect(resolved("hi_IN") == "hi")
+        #expect(resolved("fr_CA") == "fr")
+        #expect(resolved("zh_CN") == "zh-Hans")
+        #expect(resolved("zh_TW") == "zh-Hant")
+        #expect(resolved("nb_NO") == "no-Bokmål")
+        #expect(resolved("uz_UZ") == "uz-Latn")
+        // Not one tinyasr hears: English.
+        #expect(resolved("cy_GB") == "en")
     }
 
-    private func makeFolder() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("speech-models-\(UUID())", isDirectory: true)
+    @Test func aChoiceBeatsTheMacsLanguage() {
+        #expect(VoiceLanguage.resolve("mr", current: Locale(identifier: "en_US")).id == "mr")
+        #expect(VoiceLanguage.resolve("nope", current: Locale(identifier: "de_DE")).id == "de")
+    }
+
+    @Test func choicesFromEarlierVersionsCarryOver() {
+        #expect(VoiceLanguage.migrated(language: "en-IN", model: "apple", modelLanguages: [:]) == "en")
+        #expect(VoiceLanguage.migrated(language: "", model: nil, modelLanguages: [:]) == "")
+        #expect(VoiceLanguage.migrated(language: "en-GB", model: "shruti", modelLanguages: [:]) == "hi")
+        #expect(VoiceLanguage.migrated(language: "", model: "shruti", modelLanguages: ["shruti": "en"]) == "en")
+        #expect(VoiceLanguage.migrated(language: "", model: "whistle", modelLanguages: ["whistle": "de"]) == "de")
+        #expect(VoiceLanguage.migrated(language: "zh-Hant", model: nil, modelLanguages: [:]) == "zh-Hant")
+    }
+
+    @MainActor
+    @Test func carryingOverHappensOnce() throws {
+        let defaults = try #require(UserDefaults(suiteName: "voice-migration-\(UUID())"))
+        defaults.set("shruti", forKey: "voiceModel")
+        #expect(AppSettings(defaults: defaults).voiceLanguage == "hi")
+        #expect(defaults.object(forKey: "voiceModel") == nil)
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.voiceLanguage == "hi")
+        settings.voiceLanguage = "en"
+        #expect(AppSettings(defaults: defaults).voiceLanguage == "en")
+    }
+}
+
+@Suite("Speech model downloads")
+@MainActor
+struct SpeechModelStoreTests {
+    private let english = VoiceLanguage.english.model
+    private let store = SpeechModelStore(
+        folder: FileManager.default.temporaryDirectory.appendingPathComponent("speech-models-\(UUID())", isDirectory: true)
+    )
+
+    private func makeVoice(_ language: String) -> VoiceDictation {
+        let settings = AppSettings(defaults: UserDefaults(suiteName: "voice-models-\(UUID())") ?? .standard)
+        settings.voiceLanguage = language
+        return VoiceDictation(settings: settings, models: store)
     }
 
     /// Files of the published sizes (sparse, so nothing is really written).
-    private func fakeDownload(_ model: SpeechModel, in store: SpeechModelStore) throws {
+    private func fakeDownload(_ model: SpeechModel) throws {
         for file in model.files {
             let url = store.folder(for: model).appendingPathComponent(file.path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -70,89 +96,42 @@ struct SpeechModelChoiceTests {
         store.refresh()
     }
 
-    @Test func appleIsTheDefaultAndChoicesAreRemembered() {
-        let defaults = makeDefaults()
-        let settings = AppSettings(defaults: defaults)
-        #expect(settings.voiceModel == SpeechModel.appleID)
-        #expect(settings.voiceModelLanguages.isEmpty)
-        settings.voiceModel = SpeechModel.whistle.id
-        settings.voiceModelLanguages[SpeechModel.whistle.id] = "de"
-        let reloaded = AppSettings(defaults: defaults)
-        #expect(reloaded.voiceModel == "whistle")
-        #expect(reloaded.voiceModelLanguages == ["whistle": "de"])
-    }
-
-    @Test func applesTypesUntilTheChosenModelIsDownloaded() throws {
-        let store = SpeechModelStore(folder: makeFolder())
-        defer { try? FileManager.default.removeItem(at: store.folder) }
-        let settings = AppSettings(defaults: makeDefaults())
-        let voice = VoiceDictation(settings: settings, models: store)
-        settings.voiceModel = SpeechModel.shruti.id
-        #expect(store.state(of: .shruti) == .notDownloaded)
-        #expect(voice.speechModel == .apple)
-
-        try fakeDownload(.shruti, in: store)
-        #expect(store.state(of: .shruti) == .downloaded)
-        let expected: SpeechModel = SpeechModel.shruti.unsupportedReason == nil ? .shruti : .apple
-        #expect(voice.speechModel == expected)
-    }
-
-    @Test func aRetiredModelsFilesAreDeleted() throws {
-        let folder = makeFolder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let leftover = folder.appendingPathComponent("underdog-bark-3.0", isDirectory: true)
-        try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: leftover.appendingPathComponent("vocab.json").path, contents: nil)
-        _ = SpeechModelStore(folder: folder)
-        #expect(!FileManager.default.fileExists(atPath: leftover.path))
-    }
-
     @Test func aWrongSizeIsNotADownload() throws {
-        let store = SpeechModelStore(folder: makeFolder())
         defer { try? FileManager.default.removeItem(at: store.folder) }
-        try fakeDownload(.whistle, in: store)
-        #expect(store.isDownloaded(.whistle))
-        let weights = store.folder(for: .whistle).appendingPathComponent("whistle.cact")
-        let handle = try FileHandle(forWritingTo: weights)
+        try fakeDownload(english)
+        #expect(store.isDownloaded(english))
+        let handle = try FileHandle(forWritingTo: store.folder(for: english).appendingPathComponent(SpeechModel.recognizerFile))
         try handle.truncate(atOffset: 10)
         try handle.close()
         store.refresh()
-        #expect(!store.isDownloaded(.whistle))
+        #expect(!store.isDownloaded(english))
     }
 
-    @Test func removingTheModelInUseSwitchesBackToApple() throws {
-        let store = SpeechModelStore(folder: makeFolder())
+    @Test func onlyRetiredModelsAreCleanedUp() throws {
         defer { try? FileManager.default.removeItem(at: store.folder) }
-        let settings = AppSettings(defaults: makeDefaults())
-        let voice = VoiceDictation(settings: settings, models: store)
-        try fakeDownload(.whistle, in: store)
-        voice.selectModel(.whistle)
-        if SpeechModel.whistle.unsupportedReason == nil {
-            #expect(settings.voiceModel == "whistle")
+        try fakeDownload(english)
+        for id in ["whistle", "shruti", "underdog-bark-3.0"] {
+            try FileManager.default.createDirectory(at: store.folder.appendingPathComponent(id), withIntermediateDirectories: true)
         }
-        voice.removeModel(.whistle)
-        #expect(settings.voiceModel == SpeechModel.appleID)
-        #expect(!FileManager.default.fileExists(atPath: store.folder(for: .whistle).path))
-        #expect(store.state(of: .whistle) == .notDownloaded)
+        store.removeRetiredModels()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.folder.path) == [english.id])
+        #expect(store.isDownloaded(english))
     }
 
-    @Test func eachModelKeepsItsOwnLanguage() {
-        let settings = AppSettings(defaults: makeDefaults())
-        let voice = VoiceDictation(settings: settings, models: SpeechModelStore(folder: makeFolder()))
-        voice.setLanguage("en-GB", for: .apple)
-        voice.setLanguage("fr", for: .whistle)
-        #expect(voice.language(for: .apple) == "en-GB")
-        #expect(voice.language(for: .whistle) == "fr")
-        voice.setLanguage("", for: .whistle)
-        #expect(voice.language(for: .whistle) == "")
-        #expect(settings.voiceModelLanguages.isEmpty)
-    }
-
-    @Test func aModelThatCantBeChosenIsNotSelected() {
-        let settings = AppSettings(defaults: makeDefaults())
-        let voice = VoiceDictation(settings: settings, models: SpeechModelStore(folder: makeFolder()))
-        voice.selectModel(.shruti)
-        #expect(settings.voiceModel == SpeechModel.appleID)
+    @Test func onlyAPackNotInUseCanBeRemoved() throws {
+        defer { try? FileManager.default.removeItem(at: store.folder) }
+        let french = VoiceLanguage.resolve("fr").model
+        try fakeDownload(english)
+        try fakeDownload(french)
+        // Russian is in English's pack.
+        let voice = makeVoice("ru")
+        #expect(voice.unusedModels == [french])
+        voice.removeModel(english)
+        #expect(store.isDownloaded(english))
+        voice.removeModel(french)
+        #expect(!store.isDownloaded(french))
+        #expect(!FileManager.default.fileExists(atPath: store.folder(for: french).path))
+        #expect(voice.unusedModels.isEmpty)
     }
 
     @Test func checksumsAreSHA256() async throws {
@@ -163,88 +142,69 @@ struct SpeechModelChoiceTests {
     }
 }
 
-@Suite("Downloaded model plumbing")
-struct DownloadedModelPlumbingTests {
-    @Test func readsStoredAndDeflatedZipMembers() throws {
-        let text = Data(String(repeating: "needle engine ", count: 40).utf8)
-        let archive = try ZipArchive(data: Self.zip([
-            ("stored.txt", Data("hello".utf8), false),
-            ("deflated.txt", text, true),
-        ]))
-        #expect(Set(archive.names) == ["stored.txt", "deflated.txt"])
-        #expect(try archive.read("stored.txt") == Data("hello".utf8))
-        #expect(try archive.read("deflated.txt") == text)
-        #expect(throws: ZipArchive.ReadError.self) { try archive.read("missing") }
+@Suite("tinyasr")
+struct TinyASRTests {
+    private func events(_ json: String) throws -> [LiveTranscript.Event] {
+        try JSONDecoder().decode([LiveTranscript.Event].self, from: Data(json.utf8))
     }
 
-    @Test func notAZipIsAnError() {
-        #expect(throws: ZipArchive.ReadError.self) { try ZipArchive(data: Data("hello".utf8)) }
+    @Test func liveTextKeepsSettledWordsAndTheLatestGuess() throws {
+        var live = LiveTranscript()
+        live.apply(try events(#"[{"type":"partial","open":[{"text":"Can","start":0,"end":1}],"tail":[{"text":"you","start":1,"end":2}]}]"#))
+        #expect(live.text == "Can you")
+        live.apply(try events(#"[{"type":"eou","at":3.1,"p":0.93},{"type":"commit","words":[{"text":"Can"},{"text":"you?"}]},{"type":"partial","open":[],"tail":[]}]"#))
+        #expect(live.text == "Can you?")
+        live.apply(try events(#"[{"type":"partial","open":[],"tail":[{"text":"Then"}]}]"#))
+        #expect(live.text == "Can you? Then")
     }
 
-    @Test func readsTheNeedleEnginesReply() throws {
-        let reply = #"{"text":" turn off the kitchen lights ","language":"en","ttft_ms":12.5,"decode_tps":310.0}"#
-        #expect(try NeedleEngine.text(fromReply: reply) == "turn off the kitchen lights")
-        #expect(try NeedleEngine.text(fromReply: #"{"text":"मेरा order कब आएगा","language":"hi"}"#) == "मेरा order कब आएगा")
-        #expect(try NeedleEngine.text(fromReply: #"{"text":"","language":""}"#) == "")
-        #expect(throws: VoiceError.self) { try NeedleEngine.text(fromReply: "loaded in 3 ms") }
+    @Test func wordsJoinWithoutSpacesWhereTheLanguageHasNone() {
+        #expect(RecognizedWord.joined([.init(text: "你"), .init(text: "好", join: true), .init(text: "OK")]) == "你好 OK")
+        #expect(RecognizedWord.joined([]) == "")
     }
 
-    @Test func everyModelSaysWhoItSuits() {
-        for model in SpeechModel.catalog {
-            #expect(model.whyPick.hasPrefix("**Pick "))
+    @Test func lettingGoMidSentenceLeavesNoDots() {
+        #expect(TinyASRRecording.finished("I want to...") == "I want to")
+        #expect(TinyASRRecording.finished("मैं…") == "मैं")
+        #expect(TinyASRRecording.finished("Wait... what?") == "Wait... what?")
+        #expect(TinyASRRecording.finished("Done.") == "Done.")
+    }
+
+    @Test func readsGzipAndReportsDamage() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("gz-\(UUID()).gz")
+        defer { try? FileManager.default.removeItem(at: url) }
+        // printf 'hello hello hello' | gzip -n
+        let archive = try #require(Data(base64Encoded: "H4sIAAAAAAAAA8tIzcnJV8hAkACAiPnlEQAAAA=="))
+        try archive.write(to: url)
+        #expect(try TinyASRModel.gunzip(url) == Data("hello hello hello".utf8))
+        try archive.prefix(20).write(to: url)
+        #expect(throws: VoiceError.self) { try TinyASRModel.gunzip(url) }
+        #expect(throws: VoiceError.self) { try TinyASRModel.gunzip(url.appendingPathExtension("missing")) }
+    }
+
+    @Test func aFileThatIsntAModelIsAnErrorNotACrash() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pack-\(UUID())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let archive = try #require(Data(base64Encoded: "H4sIAAAAAAAAA8tIzcnJV8hAkACAiPnlEQAAAA=="))
+        for name in [SpeechModel.recognizerFile, SpeechModel.speechDetectorFile] {
+            try archive.write(to: folder.appendingPathComponent(name))
         }
+        #expect(throws: VoiceError.self) { try TinyASRModel(folder: folder) }
     }
 
-    @Test func piecesJoinWithSingleSpaces() {
-        #expect(RecordedAudio.joined(["Hello there.", "", "  How are you? "]) == "Hello there. How are you?")
-    }
-
-    // MARK: Fixtures
-
-    /// A minimal zip: each member stored or raw-deflated (CRCs are left zero; the reader doesn't check them).
-    private static func zip(_ members: [(name: String, data: Data, deflate: Bool)]) throws -> Data {
-        var archive = Data()
-        var directory = Data()
-        func append16(_ value: Int, to data: inout Data) { withUnsafeBytes(of: UInt16(value).littleEndian) { data.append(contentsOf: $0) } }
-        func append32(_ value: Int, to data: inout Data) { withUnsafeBytes(of: UInt32(value).littleEndian) { data.append(contentsOf: $0) } }
-        for member in members {
-            var body = member.data
-            if member.deflate {
-                var output = [UInt8](repeating: 0, count: member.data.count + 1024)
-                let written = member.data.withUnsafeBytes { source in
-                    compression_encode_buffer(&output, output.count, source.bindMemory(to: UInt8.self).baseAddress!, member.data.count, nil, COMPRESSION_ZLIB)
-                }
-                body = Data(output.prefix(written))
-            }
-            let offset = archive.count
-            let name = Data(member.name.utf8)
-            append32(0x0403_4B50, to: &archive)
-            for value in [20, 0, member.deflate ? 8 : 0, 0, 0] { append16(value, to: &archive) }
-            append32(0, to: &archive)
-            append32(body.count, to: &archive)
-            append32(member.data.count, to: &archive)
-            append16(name.count, to: &archive)
-            append16(0, to: &archive)
-            archive.append(name)
-            archive.append(body)
-
-            append32(0x0201_4B50, to: &directory)
-            for value in [20, 20, 0, member.deflate ? 8 : 0, 0, 0] { append16(value, to: &directory) }
-            append32(0, to: &directory)
-            append32(body.count, to: &directory)
-            append32(member.data.count, to: &directory)
-            for value in [name.count, 0, 0, 0, 0] { append16(value, to: &directory) }
-            append32(0, to: &directory)
-            append32(offset, to: &directory)
-            directory.append(name)
-        }
-        let directoryOffset = archive.count
-        archive.append(directory)
-        append32(0x0605_4B50, to: &archive)
-        for value in [0, 0, members.count, members.count] { append16(value, to: &archive) }
-        append32(directory.count, to: &archive)
-        append32(directoryOffset, to: &archive)
-        append16(0, to: &archive)
-        return archive
+    @Test func recordsAt16kHzMonoMixingEveryChannel() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
+        buffer.frameLength = 48_000
+        // Only the right channel carries sound.
+        for index in 0..<48_000 { buffer.floatChannelData![1][index] = 0.5 * sin(Float(index) / 30) }
+        let audio = RecordedAudio()
+        let heard = audio.append(buffer)
+        let recorded = audio.finish()
+        #expect(Array(recorded.prefix(heard.count)) == heard)
+        // Nothing lost at the end, where the last word is.
+        #expect(abs(recorded.count - 16_000) < 32)
+        #expect((recorded.suffix(200).map(abs).max() ?? 0) > 0.1)
     }
 }

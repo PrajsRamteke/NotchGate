@@ -9,11 +9,11 @@ import Foundation
 ///     NotchGate --send-prompt PID TEXT    type a prompt into a Claude session (diagnostics)
 ///     NotchGate --focus-session PID DIR   bring a Claude session's own window/tab forward (diagnostics)
 ///     NotchGate --now-playing             print what the Now Playing helper reports for 5 s (diagnostics)
-///     NotchGate --transcribe FILE [--live] [--model ID]
+///     NotchGate --transcribe FILE [--live] [--language CODE]
 ///                                         run an audio file through Notch Voice's recognizer (diagnostics);
 ///                                         --live plays it at speaking pace and prints the live words too;
-///                                         --model picks a speech model (apple, whistle, shruti),
-///                                         downloading it first if needed
+///                                         --language picks what to listen for (en, hi, fr…),
+///                                         downloading its model first if needed
 ///     NotchGate --snapshot DIR            render every card to PNG
 @MainActor
 enum CommandLineActions {
@@ -28,8 +28,8 @@ enum CommandLineActions {
         if let flag = arguments.firstIndex(of: "--transcribe"), arguments.count > flag + 1 {
             let path = arguments[flag + 1]
             let live = arguments.contains("--live")
-            let model = arguments.firstIndex(of: "--model").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
-            return runAsync { await transcribe(path, live: live, modelID: model) }
+            let language = arguments.firstIndex(of: "--language").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+            return runAsync { await transcribe(path, live: live, languageID: language) }
         }
         if let flag = arguments.firstIndex(of: "--focus-session"), arguments.count > flag + 2,
            let pid = Int32(arguments[flag + 1]) {
@@ -148,25 +148,22 @@ enum CommandLineActions {
 
     /// Streams an audio file through Notch Voice's recognizer in microphone-sized
     /// buffers, the same path a held shortcut takes (without the microphone or typing).
-    private static func transcribe(_ path: String, live: Bool, modelID: String?) async -> Bool {
-        let settings = AppSettings()
-        guard let model = SpeechModel.withID(modelID ?? settings.voiceModel) else {
-            report("✗ No speech model \"\(modelID ?? "")\". Pick one of: \(SpeechModel.catalog.map(\.id).joined(separator: ", "))")
+    private static func transcribe(_ path: String, live: Bool, languageID: String?) async -> Bool {
+        if let languageID, VoiceLanguage.withID(languageID) == nil {
+            report("✗ No language \"\(languageID)\". Pick one of: \(VoiceLanguage.all.map(\.id).joined(separator: ", "))")
             return false
         }
+        let language = VoiceLanguage.resolve(languageID ?? AppSettings().voiceLanguage)
+        let pack = language.model
         let store = SpeechModelStore()
-        let provider = SpeechRecognizerProvider()
         do {
-            if !store.isDownloaded(model) {
-                guard await download(model, into: store) else { return false }
+            if !store.isDownloaded(pack) {
+                guard await download(pack, into: store) else { return false }
             }
-            let folder = store.folder(for: model)
+            let folder = store.folder(for: pack)
             let loading = Date()
-            let language = model.engine == .apple ? settings.voiceLanguage : settings.voiceModelLanguages[model.id] ?? ""
-            let kind = try await provider.prepare(model, in: folder, language: language) {
-                report("• Downloading the speech model… \(Int($0 * 100))%")
-            }
-            report("• Recognizer: \(kind), \(provider.locale?.identifier ?? model.languageSummary), ready in \(String(format: "%.1f", Date().timeIntervalSince(loading))) s")
+            let model = try await Task.detached { try TinyASRModel(folder: folder) }.value
+            report("• Language: \(language.title), ready in \(String(format: "%.1f", Date().timeIntervalSince(loading))) s")
             let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
             report("• Audio: \(Int(file.processingFormat.sampleRate)) Hz, \(file.processingFormat.channelCount) channel(s)")
             let started = Date()
@@ -178,7 +175,7 @@ enum CommandLineActions {
                     FileHandle.standardOutput.write(Data(line.utf8))
                 }
             }
-            let session = try provider.makeSession(onLiveText: onLiveText)
+            let session = DictationSession(model: model, language: language.id, onLiveText: onLiveText)
             // 100 ms buffers; with --live, at the pace a microphone delivers them.
             let frames = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
             while file.framePosition < file.length {

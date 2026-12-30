@@ -40,6 +40,7 @@ cp "$BIN/notchgate-hook" "$APP/Contents/MacOS/notchgate-hook"
 cp "$BIN/libNotchGateMedia.dylib" "$APP/Contents/MacOS/libNotchGateMedia.dylib"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/Vendor/TinyASR-LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE"
 if [[ -n "$DEV" ]]; then
     for entry in "Set :CFBundleIdentifier app.notchgate.NotchGate.dev" \
                  "Set :CFBundleName NotchGate Dev" \

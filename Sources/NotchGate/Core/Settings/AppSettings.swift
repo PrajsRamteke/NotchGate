@@ -44,6 +44,7 @@ final class AppSettings {
         static let voiceEnabled = "voiceEnabled"
         static let voiceShortcut = "voiceShortcut"
         static let voiceLanguage = "voiceLanguage"
+        /// Written by versions that had several speech models; only read to carry the choice over.
         static let voiceModel = "voiceModel"
         static let voiceModelLanguages = "voiceModelLanguages"
     }
@@ -140,16 +141,8 @@ final class AppSettings {
     /// The key, or two keys, held down to talk.
     var voiceShortcut: VoiceShortcut { didSet { defaults.set(voiceShortcut.storageValue, forKey: Key.voiceShortcut) } }
 
-    /// The language Apple's recognizer listens for, as a locale identifier (see `VoiceLanguage`); empty means automatic.
+    /// The language to listen for (see `VoiceLanguage`); empty means the Mac's own.
     var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: Key.voiceLanguage) } }
-
-    /// The speech model that turns speech into text (see `SpeechModel`): Apple's, or a downloaded open-source one.
-    var voiceModel: String { didSet { defaults.set(voiceModel, forKey: Key.voiceModel) } }
-
-    /// The language picked for each downloaded model that offers a choice, by model id; missing means automatic.
-    var voiceModelLanguages: [String: String] {
-        didSet { defaults.set(voiceModelLanguages, forKey: Key.voiceModelLanguages) }
-    }
 
     // MARK: Widgets (glanceable info in the hover panel)
 
@@ -227,7 +220,6 @@ final class AppSettings {
             Key.voiceEnabled: false,
             Key.voiceShortcut: VoiceShortcut.default.storageValue,
             Key.voiceLanguage: VoiceLanguage.automatic,
-            Key.voiceModel: SpeechModel.appleID,
         ])
         playSound = defaults.bool(forKey: Key.playSound)
         attentionSound = AlertSound(rawValue: defaults.string(forKey: Key.attentionSound) ?? "") ?? .tink
@@ -266,9 +258,16 @@ final class AppSettings {
         insightsRange = InsightsRange(rawValue: defaults.string(forKey: Key.insightsRange) ?? "") ?? .day
         voiceEnabled = defaults.bool(forKey: Key.voiceEnabled)
         voiceShortcut = VoiceShortcut(storageValue: defaults.string(forKey: Key.voiceShortcut) ?? "") ?? .default
-        voiceLanguage = defaults.string(forKey: Key.voiceLanguage) ?? VoiceLanguage.automatic
-        voiceModel = defaults.string(forKey: Key.voiceModel) ?? SpeechModel.appleID
-        voiceModelLanguages = defaults.dictionary(forKey: Key.voiceModelLanguages) as? [String: String] ?? [:]
+        voiceLanguage = VoiceLanguage.migrated(
+            language: defaults.string(forKey: Key.voiceLanguage) ?? VoiceLanguage.automatic,
+            model: defaults.string(forKey: Key.voiceModel),
+            modelLanguages: defaults.dictionary(forKey: Key.voiceModelLanguages) as? [String: String] ?? [:]
+        )
+        if defaults.object(forKey: Key.voiceModel) != nil || defaults.object(forKey: Key.voiceModelLanguages) != nil {
+            defaults.set(voiceLanguage, forKey: Key.voiceLanguage)
+            defaults.removeObject(forKey: Key.voiceModel)
+            defaults.removeObject(forKey: Key.voiceModelLanguages)
+        }
     }
 
     var routerOptions: RequestRouter.Options {

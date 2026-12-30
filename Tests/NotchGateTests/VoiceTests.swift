@@ -179,9 +179,9 @@ struct VoiceSettingsTests {
         let defaults = makeDefaults()
         let settings = AppSettings(defaults: defaults)
         settings.voiceShortcut = VoiceShortcut(keys: [.leftControl, .leftOption])!
-        settings.voiceLanguage = "en-IN"
+        settings.voiceLanguage = "hi"
         #expect(AppSettings(defaults: defaults).voiceShortcut.storageValue == "leftControl+leftOption")
-        #expect(AppSettings(defaults: defaults).voiceLanguage == "en-IN")
+        #expect(AppSettings(defaults: defaults).voiceLanguage == "hi")
     }
 
     @Test func aDamagedSavedShortcutFallsBackToTheDefault() {
@@ -190,16 +190,11 @@ struct VoiceSettingsTests {
         #expect(AppSettings(defaults: defaults).voiceShortcut == .default)
     }
 
-    @Test func automaticLanguageFollowsTheMacsEnglish() {
-        #expect(VoiceLanguage.locale(for: "", current: Locale(identifier: "en_IN")).identifier == "en-IN")
-        #expect(VoiceLanguage.locale(for: "", current: Locale(identifier: "en_GB")).identifier == "en-GB")
-        // Not English: US English.
-        #expect(VoiceLanguage.locale(for: "", current: Locale(identifier: "fr_FR")).identifier == "en-US")
-        #expect(VoiceLanguage.locale(for: "en-AU").identifier == "en-AU")
-    }
-
     @Test func aNewDictationIsIdleAndOff() {
-        let voice = VoiceDictation(settings: AppSettings(defaults: makeDefaults()))
+        let voice = VoiceDictation(
+            settings: AppSettings(defaults: makeDefaults()),
+            models: SpeechModelStore(folder: FileManager.default.temporaryDirectory.appendingPathComponent("voice-\(UUID())"))
+        )
         #expect(voice.phase == .idle)
         #expect(voice.readiness == .off)
         #expect(voice.levels.count == VoiceDictation.waveformBars)
@@ -443,26 +438,6 @@ struct VoiceAudioTests {
         let quiet = AudioCapture.normalized(rms: 0.005)
         let loud = AudioCapture.normalized(rms: 0.1)
         #expect(quiet > 0 && quiet < loud && loud < 1)
-    }
-
-    @Test func liveTextKeepsSettledPhrasesAndTheLatestGuess() {
-        var live = LiveTranscript()
-        live.apply("Can you", isFinal: false)
-        live.apply("Can you refactor this", isFinal: false)
-        #expect(live.text == "Can you refactor this")
-        live.apply("Can you refactor this function?", isFinal: true)
-        #expect(live.text == "Can you refactor this function?")
-        // The next phrase's guesses come without the settled one, often with a leading space.
-        live.apply(" then add", isFinal: false)
-        #expect(live.text == "Can you refactor this function? then add")
-        live.apply(" then add a test", isFinal: false)
-        #expect(live.text == "Can you refactor this function? then add a test")
-    }
-
-    @Test func joinsRecognizedSegmentsWithSingleSpaces() {
-        guard #available(macOS 26, *) else { return }
-        #expect(AnalyzerSession.joined(["Can you refactor", "  this function?", "Thanks. "]) == "Can you refactor this function? Thanks.")
-        #expect(AnalyzerSession.joined([]) == "")
     }
 }
 

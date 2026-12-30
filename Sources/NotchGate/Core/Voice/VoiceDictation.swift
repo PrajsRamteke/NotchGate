@@ -2,9 +2,9 @@ import AppKit
 import Observation
 
 /// Notch Voice: hold the shortcut in any app, speak, let go, and the words are typed
-/// where the cursor is. The speech model listens on this Mac, so audio never leaves it:
-/// Apple's recognizer, or a free open-source model the user downloads (see `SpeechModel`).
-/// Its text is typed as is, with no account or API key involved.
+/// where the cursor is. tinyasr listens on this Mac (see `TinyASRModel`), so audio never
+/// leaves it; picking a language downloads its pack once (see `SpeechModel`). Its text is
+/// typed as is, with no account or API key involved.
 @MainActor
 @Observable
 final class VoiceDictation {
@@ -28,11 +28,12 @@ final class VoiceDictation {
         case failed(VoiceError)
     }
 
-    /// The on-device speech model for the chosen language.
+    /// The model that types.
     enum ModelState: Equatable {
         case unloaded
-        case loading(progress: Double?)
-        case ready(RecognizerKind)
+        /// Downloading or loading the chosen language's pack.
+        case loading
+        case ready
         case failed(VoiceError)
     }
 
@@ -44,28 +45,25 @@ final class VoiceDictation {
 
     let settings: AppSettings
     let permissions: VoicePermissions
-    /// The downloaded open-source speech models.
+    /// The downloaded language packs.
     let models: SpeechModelStore
 
     private(set) var phase: Phase = .idle
     private(set) var model: ModelState = .unloaded
-    /// A model getting ready while the current one keeps typing: the first load of a
-    /// downloaded model can take minutes.
-    private(set) var switchingTo: SpeechModel?
+    /// The language typed in right now; the chosen one takes over once its pack is here.
+    private(set) var typingLanguage: VoiceLanguage?
     /// Loudness history for the waveform, oldest first.
     private(set) var levels = Array(repeating: Float(0), count: waveformBars)
     /// The words heard so far, shown in the pill while you talk.
     private(set) var liveText = ""
     private(set) var lastTranscript: String?
 
-    @ObservationIgnored private let recognizer = SpeechRecognizerProvider()
+    @ObservationIgnored private var recognizer: TinyASRModel?
     @ObservationIgnored private var monitor: VoiceKeyMonitor!
     @ObservationIgnored private var overlay: VoiceOverlayController!
     @ObservationIgnored private var capture: AudioCapture?
     @ObservationIgnored private var session: DictationSession?
     @ObservationIgnored private var restartsLeft = 0
-    @ObservationIgnored private var preparedModel: String?
-    @ObservationIgnored private var preparedLanguage: String?
     /// Opened System Settings → Accessibility after a dictation couldn't be typed.
     @ObservationIgnored private var showedAccessibilitySettings = false
     @ObservationIgnored private var prepareTask: Task<Void, Never>?
@@ -83,11 +81,6 @@ final class VoiceDictation {
         overlay = VoiceOverlayController(dictation: self)
     }
 
-    var recognizerKind: RecognizerKind? {
-        if case .ready(let kind) = model { return kind }
-        return nil
-    }
-
     var readiness: Readiness {
         guard settings.voiceEnabled else { return .off }
         if Self.isUnbundled { return .failed(.unbundled) }
@@ -95,7 +88,9 @@ final class VoiceDictation {
         if !missingPermissions.isEmpty { return .needsPermissions }
         switch model {
         case .ready: return .ready
-        case .loading(let progress): return .preparing(progress: progress)
+        case .loading:
+            if case .downloading(let progress) = models.state(of: language.model) { return .preparing(progress: progress) }
+            return .preparing(progress: nil)
         case .unloaded, .failed: return .preparing(progress: nil)
         }
     }
@@ -105,15 +100,13 @@ final class VoiceDictation {
         var missing: [VoicePermissions.Pane] = []
         if permissions.microphone != .granted { missing.append(.microphone) }
         if !permissions.accessibility { missing.append(.accessibility) }
-        if recognizerKind?.needsSpeechPermission == true, permissions.speechRecognition != .granted {
-            missing.append(.speechRecognition)
-        }
         return missing
     }
 
     // MARK: Lifecycle
 
     func start() {
+        models.removeRetiredModels()
         if settings.voiceEnabled { activate(asking: false) }
     }
 
@@ -132,69 +125,36 @@ final class VoiceDictation {
         monitor.shortcut = shortcut
     }
 
-    // MARK: Speech models
+    // MARK: Language
 
-    /// The model that types: the chosen one once it's downloaded, Apple's until then.
-    var speechModel: SpeechModel {
-        guard let chosen = SpeechModel.withID(settings.voiceModel), models.isDownloaded(chosen), chosen.unsupportedReason == nil else {
-            return .apple
-        }
-        return chosen
+    /// The language to listen for.
+    var language: VoiceLanguage { VoiceLanguage.resolve(settings.voiceLanguage) }
+
+    /// The chosen language, while its pack is still on its way and another one types.
+    var switchingTo: VoiceLanguage? {
+        guard model == .ready, let typingLanguage, typingLanguage != language else { return nil }
+        return language
     }
 
-    /// The model whose text is typed right now, for the settings.
-    var typingModelName: String {
-        switch recognizerKind {
-        case .needle: return preparedModel.flatMap(SpeechModel.withID)?.name ?? "The current model"
-        case .speechTranscriber, .dictationTranscriber, .legacy, nil: return "Apple's recognizer"
-        }
+    /// Listens for `language` from now on, downloading its pack if it isn't here yet.
+    func setLanguage(_ language: VoiceLanguage) {
+        settings.voiceLanguage = language.id
+        if settings.voiceEnabled { prepareModel() }
     }
 
-    /// The language `model` listens for: an English accent for Apple's, the model's own choice for others.
-    func language(for model: SpeechModel) -> String {
-        model.engine == .apple ? settings.voiceLanguage : settings.voiceModelLanguages[model.id] ?? ""
+    /// Downloaded packs other than the chosen language's, which can be removed.
+    var unusedModels: [SpeechModel] {
+        SpeechModel.catalog.filter { models.isDownloaded($0) && $0 != language.model && $0 != typingLanguage?.model }
     }
 
-    func setLanguage(_ id: String, for model: SpeechModel) {
-        if model.engine == .apple {
-            settings.voiceLanguage = id
-        } else {
-            settings.voiceModelLanguages[model.id] = id.isEmpty ? nil : id
-        }
-        if settings.voiceEnabled, model == speechModel { prepareModel() }
-    }
-
-    /// Types with `model` from now on (it must be downloaded).
-    func selectModel(_ model: SpeechModel) {
-        guard models.isDownloaded(model), model.unsupportedReason == nil else { return }
-        settings.voiceModel = model.id
-        guard settings.voiceEnabled, switchingTo != model else { return }
-        if preparedModel != model.id || switchingTo != nil { prepareModel() }
-    }
-
-    /// Downloads `model`, then switches to it.
-    func download(_ model: SpeechModel) {
-        models.download(model) { [weak self] succeeded in
-            if succeeded { self?.selectModel(model) }
-        }
-    }
-
-    func cancelDownload(_ model: SpeechModel) {
-        models.cancelDownload(model)
-    }
-
-    /// Deletes a downloaded model. If it was typing, Apple's takes over.
     func removeModel(_ model: SpeechModel) {
-        let wasInUse = speechModel == model || switchingTo == model
+        guard unusedModels.contains(model) else { return }
         models.remove(model)
-        if settings.voiceModel == model.id { settings.voiceModel = SpeechModel.appleID }
-        if settings.voiceEnabled, wasInUse { prepareModel() }
     }
 
-    /// Re-reads which models are on disk (the settings call this when they open).
+    /// Re-reads which packs are on disk (the settings call this when they open).
     func refreshModels() {
         models.refresh()
-        if settings.voiceEnabled, let preparedModel, preparedModel != speechModel.id, switchingTo == nil { prepareModel() }
     }
 
     /// While the settings record a new shortcut, holding keys mustn't start dictation.
@@ -215,12 +175,12 @@ final class VoiceDictation {
         switch pane {
         case .microphone: Task { await permissions.requestMicrophone() }
         case .accessibility: permissions.requestAccessibility()
-        case .speechRecognition: Task { await permissions.requestSpeechRecognition() }
         }
     }
 
-    /// After a failed download, try again.
+    /// After a pack didn't download or load, try again. One that didn't load is downloaded afresh.
     func retryModel() {
+        if case .failed(.modelLoadFailed) = model { models.remove(language.model) }
         prepareModel()
     }
 
@@ -229,10 +189,7 @@ final class VoiceDictation {
         overlay.prepare()
         refreshPermissions()
         monitor.start()
-        let speechModel = self.speechModel
-        if preparedModel != speechModel.id || preparedLanguage != language(for: speechModel) || recognizerKind == nil {
-            prepareModel()
-        }
+        if model != .ready || typingLanguage != language { prepareModel() }
         watchPermissions()
         if asking { Task { await askForMissingPermissions() } }
     }
@@ -251,8 +208,7 @@ final class VoiceDictation {
         // A transcription cut short (a real one, or the preview's pretend one) has nobody
         // left to end it.
         if phase == .transcribing { show(.idle) }
-        switchingTo = nil
-        if case .loading = model { model = .unloaded }
+        if model == .loading { model = .unloaded }
     }
 
     /// One macOS prompt at a time: the microphone first, then Accessibility.
@@ -261,41 +217,49 @@ final class VoiceDictation {
         if !permissions.accessibility { permissions.requestAccessibility() }
     }
 
+    /// Readies the chosen language: downloads its pack if needed, then loads it. Until then,
+    /// the language in use (if any) keeps typing.
     private func prepareModel() {
         prepareTask?.cancel()
-        let speechModel = self.speechModel
-        let language = language(for: speechModel)
-        let folder = models.folder(for: speechModel)
-        let progress: @MainActor (Double) -> Void = { [weak self] fraction in
-            guard let self, case .loading = self.model else { return }
-            self.model = .loading(progress: fraction)
-        }
-        // A new model gets ready while the current one keeps typing.
-        let hasRecognizer = recognizerKind != nil && preparedModel != speechModel.id
-        switchingTo = hasRecognizer ? speechModel : nil
-        if !hasRecognizer { model = .loading(progress: nil) }
+        let language = self.language
+        let pack = language.model
+        if recognizer == nil { model = .loading }
 
-        prepareTask = Task { [weak self, recognizer] in
+        guard models.isDownloaded(pack) else {
+            models.download(pack) { [weak self] succeeded in
+                // Another language may have been picked, or Notch Voice switched off, meanwhile.
+                guard let self, self.settings.voiceEnabled, self.language.model == pack else { return }
+                if succeeded { return self.prepareModel() }
+                guard case .failed(let reason) = self.models.state(of: pack), self.recognizer == nil else { return }
+                self.model = .failed(.modelDownloadFailed(reason))
+            }
+            return
+        }
+
+        // The pack in memory may hear this language too.
+        if let recognizer, typingLanguage?.model == pack { return adopt(recognizer, for: language) }
+        let folder = models.folder(for: pack)
+        prepareTask = Task { [weak self] in
             do {
-                let kind = try await recognizer.prepare(speechModel, in: folder, language: language, progress: progress)
-                guard !Task.isCancelled, let self else { return }
-                self.model = .ready(kind)
-                self.switchingTo = nil
-                self.preparedModel = speechModel.id
-                self.preparedLanguage = language
-                Log.voice.info("Voice ready: \(String(describing: kind), privacy: .public)")
-                if kind.needsSpeechPermission, self.permissions.speechRecognition == .notAsked {
-                    await self.permissions.requestSpeechRecognition()
-                }
+                let loaded = try await Task.detached(priority: .userInitiated) { try TinyASRModel(folder: folder) }.value
+                guard !Task.isCancelled else { return }
+                self?.adopt(loaded, for: language)
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                let failure = error as? VoiceError ?? .modelDownloadFailed(error.localizedDescription)
-                self.switchingTo = nil
-                self.preparedModel = nil
+                let failure = error as? VoiceError ?? .modelLoadFailed(error.localizedDescription)
+                self.recognizer = nil
+                self.typingLanguage = nil
                 self.model = .failed(failure)
                 Log.voice.error("Voice model failed: \(failure.detail, privacy: .public)")
             }
         }
+    }
+
+    private func adopt(_ recognizer: TinyASRModel, for language: VoiceLanguage) {
+        self.recognizer = recognizer
+        typingLanguage = language
+        model = .ready
+        Log.voice.info("Voice ready: \(language.title, privacy: .public)")
     }
 
     /// Notices permissions granted (or revoked) in System Settings while NotchGate runs.
@@ -338,15 +302,15 @@ final class VoiceDictation {
         guard settings.voiceEnabled, !isBusy else { return }
         permissions.refresh()
         if permissions.microphone != .granted { return show(.failed(.microphoneDenied)) }
-        switch model {
-        case .ready: break
-        case .failed(let error): return show(.failed(error))
-        case .loading, .unloaded: return show(.failed(.notReady))
+        if case .failed(let error) = model {
+            // Perhaps the Mac was offline: have another go for next time.
+            if error.canRetry { retryModel() }
+            return show(.failed(error))
         }
+        guard model == .ready, let recognizer, let typingLanguage else { return show(.failed(.notReady)) }
 
         do {
-            // A fast listener shows the words as you speak.
-            let session = try recognizer.makeSession { [weak self] text in
+            let session = DictationSession(model: recognizer, language: typingLanguage.id) { [weak self] text in
                 Task { @MainActor in self?.showLive(text) }
             }
             self.session = session
@@ -393,7 +357,7 @@ final class VoiceDictation {
         }
 
         show(.transcribing)
-        // Downloaded models may read the whole recording on release: allow for long ones.
+        // The whole recording is read on release: allow for long ones.
         let limit = Self.transcribeTimeout + .seconds(Date().timeIntervalSince(since) / 2)
         finishTask = Task { [weak self] in
             do {
@@ -407,8 +371,6 @@ final class VoiceDictation {
                 guard !Task.isCancelled else { return }
                 Log.voice.error("Transcription failed: \(failure.detail, privacy: .public)")
                 self?.show(.failed(failure))
-                // The model may have been removed from disk: get it again for next time.
-                if case .recognitionFailed = failure { self?.prepareModel() }
             }
         }
     }

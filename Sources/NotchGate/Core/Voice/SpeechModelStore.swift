@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Observation
 
-/// The open-source speech models on this Mac. Downloads them from Hugging Face into
+/// The tinyasr language packs on this Mac. Downloads them from Hugging Face into
 /// ~/Library/Application Support/NotchGate/Speech Models, checks every file against its
 /// published size and SHA-256 before using it, and removes them again.
 @MainActor
@@ -37,19 +37,22 @@ final class SpeechModelStore {
     @ObservationIgnored private var downloads: [String: Task<Void, Never>] = [:]
 
     /// Models no longer offered, whose files are deleted if an older NotchGate left them behind.
-    private static let retiredIDs = ["underdog-bark-3.0"]
+    private static let retiredIDs = ["underdog-bark-3.0", "whistle", "shruti"]
 
     init(folder: URL = SpeechModelStore.defaultFolder) {
         self.folder = folder
+        refresh()
+    }
+
+    func removeRetiredModels() {
         for id in Self.retiredIDs {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(id, isDirectory: true))
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(id + ".partial", isDirectory: true))
         }
-        refresh()
     }
 
     func state(of model: SpeechModel) -> State {
-        model.isBuiltIn ? .downloaded : states[model.id] ?? .notDownloaded
+        states[model.id] ?? .notDownloaded
     }
 
     func isDownloaded(_ model: SpeechModel) -> Bool {
@@ -62,7 +65,7 @@ final class SpeechModelStore {
 
     /// Re-reads what's on disk. Cheap: it checks sizes; checksums were checked on download.
     func refresh() {
-        for model in SpeechModel.catalog where !model.isBuiltIn {
+        for model in SpeechModel.catalog {
             switch states[model.id] {
             case .downloading: continue
             case .failed where !Self.hasAllFiles(model, in: folder(for: model)): continue
@@ -73,7 +76,7 @@ final class SpeechModelStore {
 
     /// Downloads every file of `model`, then calls `completion` with whether it worked.
     func download(_ model: SpeechModel, completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
-        guard !model.isBuiltIn, downloads[model.id] == nil else { return }
+        guard downloads[model.id] == nil else { return }
         states[model.id] = .downloading(progress: 0)
         let staging = folder.appendingPathComponent(model.id + ".partial", isDirectory: true)
         let destination = folder(for: model)
@@ -101,14 +104,9 @@ final class SpeechModelStore {
         }
     }
 
-    func cancelDownload(_ model: SpeechModel) {
-        downloads[model.id]?.cancel()
-    }
-
     /// Deletes the model's files (and any half-finished download).
     func remove(_ model: SpeechModel) {
-        guard !model.isBuiltIn else { return }
-        cancelDownload(model)
+        downloads[model.id]?.cancel()
         try? FileManager.default.removeItem(at: folder(for: model))
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(model.id + ".partial", isDirectory: true))
         states[model.id] = .notDownloaded
@@ -227,7 +225,7 @@ final class SpeechModelStore {
         }
     }
 
-    /// SHA-256 of a file, read in pieces (the largest file is 189 MB).
+    /// SHA-256 of a file, read in pieces (a pack is up to 40 MB).
     nonisolated static func sha256(of url: URL) async throws -> String {
         try await Task.detached(priority: .utility) {
             let file = try FileHandle(forReadingFrom: url)

@@ -197,29 +197,20 @@ message.
   **Inserted**: the words are typed straight into the focused field. Only in a password
   field (or without Accessibility) do they go on the clipboard instead, for ⌘V. Whatever
   you had copied is put back after typing.
-- **Speech model**: pick who turns your speech into text. Every choice runs on your Mac,
-  with no account and no API key. They're listed smallest download first; rest the
-  pointer on one to see who it suits:
-  - **Apple** (built in): Apple's newest on-device speech model (macOS 26 and later;
-    macOS 14–15 use the older recognizer). Pick the **Language** that matches your
-    accent, e.g. English (India); **Automatic** follows your Mac's region.
-  - **[Whistle](https://huggingface.co/Cactus-Compute/whistle)** by Cactus Compute (17 MB,
-    Apache 2.0): English, German, French, Spanish, Italian, Dutch and Polish, with the
-    language detected by itself or picked under **Language**.
-  - **[Shruti](https://huggingface.co/udgamlabs/Shruti)** by Udgam Labs (30 MB, Apache 2.0):
-    Hindi, English and Hinglish. Hindi is written in Devanagari and English words stay in
-    English (“मेरा order कब आएगा”). It's Whistle retrained on Indian speech; pick
-    **English only** under **Language** for speech that's all English.
-
-  Whistle and Shruti run on the CPU with Cactus's needle engine, which downloads with
-  them (Apple silicon).
-  Press **↓** beside a model to download it from Hugging Face; every file is checked
-  against its published SHA-256, and when it's done NotchGate switches to it. Its own
-  text is typed then, with no Apple step. The 🗑 button removes it again. Models live
-  in `~/Library/Application Support/NotchGate/Speech Models`.
+- **Language**: pick the one you speak, from about 75. Speech is recognized on your Mac
+  (Apple silicon or Intel) by [tinyasr](https://github.com/dkaraush/tinyasr), a free
+  open-source engine (Apache 2.0), with no account and no API key. It starts with your
+  Mac's language.
+  - Picking a language downloads its model once from
+    [Hugging Face](https://huggingface.co/TelegramMessenger/TinyASR), about 32–40 MB, checked
+    against its published SHA-256. Related languages share one (English, Russian and
+    Ukrainian, for example), and the language you had keeps typing until the new one is ready.
+  - **Hindi and Hinglish** writes Hindi in Devanagari and keeps many English words in English
+    letters (“इस function को refactor करो”).
+  - Models live in `~/Library/Application Support/NotchGate/Speech Models`. The 🗑 button
+    removes one you no longer use.
 - **Live words**: your words appear in the pill as you speak. When you let go, a more
-  accurate pass of the same recording is typed (Whistle types when you let go, without
-  live words).
+  accurate pass over the whole recording is typed.
 
 ## Settings
 
@@ -351,11 +342,10 @@ to finish.
 
 Everything stays on your Mac. NotchGate talks to Claude Code through a private
 local socket that only your user can access, and contacts the network only to
-check GitHub for updates (and Hugging Face, when you download a speech model).
+check GitHub for updates (and Hugging Face, to download Notch Voice's speech models).
 
-Notch Voice recognizes speech on your Mac, so your audio never leaves it (macOS
-downloads its speech model from Apple once; an open-source model you pick downloads
-once from Hugging Face). The transcribed text is only ever typed where your cursor is.
+Notch Voice recognizes speech on your Mac, so your audio never leaves it (each
+language's model downloads once from Hugging Face). The transcribed text is only ever typed where your cursor is.
 
 ## Troubleshooting
 
@@ -388,7 +378,7 @@ already on for NotchGate but still shows as missing (macOS can forget it after a
 update), remove NotchGate from **System Settings → Privacy & Security → Accessibility**
 with **−** and add it again. To test speech recognition on its own, run
 `/Applications/NotchGate.app/Contents/MacOS/NotchGate --transcribe recording.m4a`
-(add `--model whistle` or `--model shruti` to try a downloaded model).
+(add `--language hi`, or another code, to try a language other than the one you picked).
 </details>
 
 <details>

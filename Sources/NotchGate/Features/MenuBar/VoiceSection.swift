@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 import SwiftUI
 
 /// Notch Voice settings: the switch, the permissions it needs, the hold-to-talk key,
-/// the speech model and its language.
+/// and the language to listen for.
 struct VoiceSection: View {
     @Bindable var settings: AppSettings
     let voice: VoiceDictation
@@ -12,7 +12,7 @@ struct VoiceSection: View {
         SettingsGroup {
             SettingRow(
                 title: "Notch Voice",
-                info: "Hold your shortcut in any app, say what you want, and let go: your words are typed where the cursor is.\n\nSpeech is recognized on this Mac, by Apple's recognizer or a free open-source model you download, so your audio never leaves it. Press ▶ to see where the pill appears.",
+                info: "Hold your shortcut in any app, say what you want, and let go: your words are typed where the cursor is.\n\nSpeech is recognized on this Mac by **tinyasr**, a free open-source model, so your audio never leaves it. Press ▶ to see where the pill appears.",
                 isOn: Binding(get: { settings.voiceEnabled }, set: { [voice] in voice.setEnabled($0) })
             ) {
                 PreviewButton(help: "Preview Notch Voice") { [voice] in voice.preview() }
@@ -34,9 +34,9 @@ struct VoiceSection: View {
                         ShortcutRecorderButton(voice: voice)
                     }
                     .settingRowPadding(isIndented: true)
-                    SpeechModelList(voice: voice)
                     languageRow
                     statusRow
+                    ForEach(voice.unusedModels) { UnusedModelRow(voice: voice, model: $0) }
                     if let last = voice.lastTranscript {
                         LastTranscriptRow(text: last) { [voice] in voice.copyLastTranscript() }
                     }
@@ -46,7 +46,7 @@ struct VoiceSection: View {
         }
         .animation(.snappy(duration: 0.25), value: settings.voiceEnabled)
         .animation(.snappy(duration: 0.25), value: voice.missingPermissions)
-        .animation(.snappy(duration: 0.25), value: voice.speechModel)
+        .animation(.snappy(duration: 0.25), value: voice.unusedModels)
         .onAppear(perform: menuOpened)
         .background(WindowKeyObserver(onBecomeKey: menuOpened))
     }
@@ -56,29 +56,25 @@ struct VoiceSection: View {
         voice.refreshModels()
     }
 
-    /// The active model's languages, when it offers a choice.
-    @ViewBuilder
     private var languageRow: some View {
-        let model = voice.speechModel
-        if !model.languages.isEmpty {
-            HStack(spacing: 8) {
-                SettingLabel(
-                    title: "Language",
-                    info: model.engine == .apple
-                        ? "Pick the English that matches your accent: it's the biggest accuracy win. **Automatic** uses your Mac's region."
-                        : "\(model.name) works out the language by itself. Pick one if it guesses wrong."
-                )
-                Spacer(minLength: 8)
-                Picker("Language", selection: Binding(get: { voice.language(for: model) }, set: { [voice] in voice.setLanguage($0, for: model) })) {
-                    ForEach(model.languages, id: \.id) { Text($0.title).tag($0.id) }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .controlSize(.small)
-                .fixedSize()
+        HStack(spacing: 8) {
+            SettingLabel(
+                title: "Language",
+                info: "The language you speak. Picking one downloads its speech model once (about 32–40 MB, related languages share one).\n\n**Hindi and Hinglish** keeps many English words in English letters.\n\nThe models are [tinyasr](\(SpeechModel.page.absoluteString)): free and open source (Apache 2.0), from Hugging Face."
+            )
+            Spacer(minLength: 8)
+            Picker("Language", selection: Binding(
+                get: { voice.language.id },
+                set: { [voice] id in VoiceLanguage.withID(id).map(voice.setLanguage) }
+            )) {
+                ForEach(VoiceLanguage.all) { Text($0.title).tag($0.id) }
             }
-            .settingRowPadding(isIndented: true)
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
         }
+        .settingRowPadding(isIndented: true)
     }
 
     @ViewBuilder
@@ -86,7 +82,7 @@ struct VoiceSection: View {
         let status = self.status
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             SettingStatus(status.text, tone: status.tone, isIndented: true)
-            if case .failed(let error) = voice.readiness, error.canRetry {
+            if canRetry {
                 Spacer(minLength: 4)
                 Button("Try again") { voice.retryModel() }
                     .controlSize(.mini)
@@ -96,6 +92,17 @@ struct VoiceSection: View {
         .padding(.top, 6)
     }
 
+    private var canRetry: Bool {
+        if case .failed(let error) = voice.readiness { return error.canRetry }
+        return switchFailure != nil
+    }
+
+    /// Why the newly picked language's pack didn't download, while the last one still types.
+    private var switchFailure: String? {
+        guard let next = voice.switchingTo, case .failed(let reason) = voice.models.state(of: next.model) else { return nil }
+        return reason
+    }
+
     private var status: (text: String, tone: SettingStatus.Tone) {
         switch voice.readiness {
         case .off:
@@ -103,28 +110,29 @@ struct VoiceSection: View {
         case .needsPermissions:
             return ("Allow the access above to start.", .warning)
         case .preparing(let progress):
-            if let progress, progress > 0, progress < 1 {
-                return ("Downloading Apple's speech model… \(Int(progress * 100))%", .normal)
-            }
+            if let progress { return (downloading(voice.language, progress), .normal) }
             return ("Getting the speech model ready…", .normal)
         case .failed(let error):
             return (error.detail, .error)
         case .ready:
             if let next = voice.switchingTo {
-                return ("Loading \(next.name)… \(voice.typingModelName) types until then.", .normal)
+                let current = voice.typingLanguage?.title ?? "The last language"
+                if let switchFailure { return ("\(next.title) didn't download: \(switchFailure) \(current) still types.", .error) }
+                if case .downloading(let progress) = voice.models.state(of: next.model) {
+                    return ("\(downloading(next, progress)) \(current) types until then.", .normal)
+                }
+                return ("Loading \(next.title)…", .normal)
             }
             if settings.voiceShortcut.usesFunctionKeyAlone {
                 return ("Set System Settings → Keyboard → “Press 🌐 key to” → Do Nothing, or fn also opens its own menu.", .warning)
             }
-            if voice.recognizerKind == .legacy {
-                return ("Ready: hold \(settings.voiceShortcut.spokenName). macOS 26 or later recognizes speech more accurately.", .normal)
-            }
-            if voice.speechModel.engine != .apple {
-                return ("Ready: hold \(settings.voiceShortcut.spokenName) in any app and speak. \(voice.speechModel.name) types what it hears.", .normal)
-            }
             return ("Ready: hold \(settings.voiceShortcut.spokenName) in any app and speak.", .normal)
         }
     }
+}
+
+private func downloading(_ language: VoiceLanguage, _ progress: Double) -> String {
+    "Downloading \(language.title) (\(UnusedModelRow.megabytes(language.model.downloadSize)))… \(Int(progress * 100))%."
 }
 
 extension VoiceSection {
@@ -135,176 +143,43 @@ extension VoiceSection {
 
 // MARK: Speech models
 
-/// Every speech model, one row each: pick a downloaded one to type with, or download one.
-private struct SpeechModelList: View {
-    let voice: VoiceDictation
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SettingLabel(
-                title: "Speech model",
-                info: "Which model turns your speech into text. Every one runs on this Mac, with no account or API key, and your audio never leaves it.\n\n**Apple** is built in. The others are free, open-source models: download one once and its own text is typed, with no Apple step."
-            )
-            .padding(.bottom, 2)
-            ForEach(SpeechModel.catalog) { model in
-                SpeechModelRow(voice: voice, model: model)
-            }
-        }
-        .padding(.vertical, 6)
-        .padding(.leading, 14)
-    }
-}
-
-struct SpeechModelRow: View {
+/// A downloaded pack no language in use needs, with a button to free its space.
+private struct UnusedModelRow: View {
     let voice: VoiceDictation
     let model: SpeechModel
     @State private var confirmingRemoval = false
-    @State private var isHovered = false
-    /// Who the model suits, in a bubble once the pointer rests on the row.
-    @State private var showsWhy = false
-    @State private var pendingWhy: Task<Void, Never>?
-    @Environment(\.infoTipPreview) private var preview
-
-    private var state: SpeechModelStore.State { voice.models.state(of: model) }
-    private var isActive: Bool { voice.speechModel == model }
-    private var canSelect: Bool { state == .downloaded && model.unsupportedReason == nil && !isActive }
 
     var body: some View {
-        HStack(spacing: 8) {
-            radio
-            VStack(alignment: .leading, spacing: 1) {
-                SettingLabel(title: model.name, info: model.about)
-                Text(subtitle.text)
-                    .font(.caption)
-                    .foregroundStyle(subtitle.isProblem ? AnyShapeStyle(Theme.Palette.danger) : AnyShapeStyle(.secondary))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .opacity(model.unsupportedReason == nil ? 1 : 0.55)
-            // The words take the width they need before the gap does.
-            .layoutPriority(1)
+        HStack(spacing: 6) {
+            Text("Also downloaded: \(model.name)")
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .foregroundStyle(.secondary)
             Spacer(minLength: 6)
-            accessory
-        }
-        .padding(.vertical, 4)
-        .padding(.horizontal, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.primary.opacity(isActive ? 0.06 : isHovered && canSelect ? 0.035 : 0))
-        )
-        .contentShape(Rectangle())
-        .onHover(perform: hover)
-        .onTapGesture { if canSelect { voice.selectModel(model) } }
-        .onDisappear { pendingWhy?.cancel() }
-        .infoTip(model.whyPick, isShowing: showsWhy || preview == Self.whyPreview(model))
-        .accessibilityHint(Text(InfoTip.attributed(model.whyPick)))
-        .animation(.snappy(duration: 0.2), value: state)
-    }
-
-    /// Snapshots: shows this row's bubble open.
-    static func whyPreview(_ model: SpeechModel) -> String {
-        "why \(model.id)"
-    }
-
-    /// A longer pause than an ⓘ's, so moving down the list doesn't flash every bubble.
-    private func hover(_ hovering: Bool) {
-        isHovered = hovering
-        pendingWhy?.cancel()
-        guard hovering else {
-            showsWhy = false
-            return
-        }
-        pendingWhy = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled else { return }
-            showsWhy = true
-        }
-    }
-
-    @ViewBuilder
-    private var radio: some View {
-        if voice.switchingTo == model {
-            ProgressView().controlSize(.mini).frame(width: 14, height: 14)
-        } else {
-            Image(systemName: isActive ? "largecircle.fill.circle" : "circle")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isActive ? AnyShapeStyle(Theme.Palette.clay) : AnyShapeStyle(.tertiary))
-                .frame(width: 14, height: 14)
-                .opacity(state == .downloaded ? 1 : 0.45)
-        }
-    }
-
-    private var subtitle: (text: String, isProblem: Bool) {
-        if let reason = model.unsupportedReason { return (reason, false) }
-        if case .failed(let reason) = state { return (reason, true) }
-        return ("\(model.summary) · \(model.languageSummary)", false)
-    }
-
-    @ViewBuilder
-    private var accessory: some View {
-        if model.unsupportedReason != nil {
-            EmptyView()
-        } else {
-            switch state {
-            case .notDownloaded:
-                Button { voice.download(model) } label: {
-                    Label(Self.megabytes(model.downloadSize), systemImage: "arrow.down.circle")
-                }
-                .controlSize(.small)
-                .help("Download \(model.name) from Hugging Face")
-            case .downloading(let progress):
-                HStack(spacing: 5) {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear)
-                        .tint(Theme.Palette.clay)
-                        .frame(width: 46)
-                    Text("\(Int(progress * 100))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 28, alignment: .trailing)
-                    Button { voice.cancelDownload(model) } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            // Two clicks, so one stray click doesn't throw away a download.
+            if confirmingRemoval {
+                Button("Remove") { voice.removeModel(model) }
+                    .controlSize(.mini)
+                    .tint(Theme.Palette.danger)
+                    .task {
+                        try? await Task.sleep(for: .seconds(3))
+                        confirmingRemoval = false
                     }
-                    .buttonStyle(.plain)
-                    .help("Stop downloading")
+            } else {
+                Button { confirmingRemoval = true } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
                 }
-            case .failed:
-                Button("Try again") { voice.download(model) }
-                    .controlSize(.small)
-            case .downloaded where model.isBuiltIn:
-                EmptyView()
-            case .downloaded:
-                removeButton
+                .buttonStyle(.plain)
+                .help("Remove \(model.name) from this Mac (\(Self.megabytes(model.downloadSize)))")
             }
         }
-    }
-
-    /// Two clicks, so one stray click doesn't throw away a download.
-    @ViewBuilder
-    private var removeButton: some View {
-        if confirmingRemoval {
-            Button("Remove") {
-                confirmingRemoval = false
-                voice.removeModel(model)
-            }
-            .controlSize(.small)
-            .tint(Theme.Palette.danger)
-            .task {
-                try? await Task.sleep(for: .seconds(3))
-                confirmingRemoval = false
-            }
-        } else {
-            Button { confirmingRemoval = true } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .opacity(isHovered || isActive ? 1 : 0.55)
-            .help("Remove \(model.name) from this Mac (\(Self.megabytes(model.downloadSize)))")
-        }
+        .font(.caption)
+        .padding(.leading, 14)
+        .padding(.bottom, 7)
     }
 
     static func megabytes(_ bytes: Int64) -> String {
@@ -336,7 +211,6 @@ private struct PermissionRow: View {
         switch pane {
         case .microphone: return "Microphone"
         case .accessibility: return "Accessibility"
-        case .speechRecognition: return "Speech Recognition"
         }
     }
 
@@ -346,15 +220,12 @@ private struct PermissionRow: View {
             return "So Notch Voice can hear you while you hold the key. Nothing is recorded otherwise."
         case .accessibility:
             return "So \(VoicePermissions.appName) can notice your shortcut in other apps and type the words where your cursor is.\n\n**Allow** adds it to System Settings' Accessibility list: switch it on there. If it's on but this still shows, macOS has forgotten it after an update: remove it with − and press **Allow** again."
-        case .speechRecognition:
-            return "macOS 14 and 15 need this for on-device speech recognition."
         }
     }
 
     private var isFirstAsk: Bool {
         switch pane {
         case .microphone: return permissions.microphone == .notAsked
-        case .speechRecognition: return permissions.speechRecognition == .notAsked
         case .accessibility: return true
         }
     }
