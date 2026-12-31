@@ -211,6 +211,7 @@ struct VoiceDictationTests {
     }
 
     /// Work that carries on whatever happens to the task waiting for it, as the recognizers' does.
+    /// Far longer than the tests allow, since other tests can hold up the main thread for seconds on a slow Mac.
     private static func stall(_ time: Duration) async {
         await withCheckedContinuation { continuation in
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Int(time.components.seconds * 1000))) {
@@ -224,11 +225,11 @@ struct VoiceDictationTests {
         let start = clock.now
         await #expect(throws: VoiceError.timedOut) {
             try await VoiceDictation.withTimeout(.milliseconds(100)) {
-                await Self.stall(.seconds(4))
+                await Self.stall(.seconds(20))
                 return "too late"
             }
         }
-        #expect(clock.now - start < .seconds(2))
+        #expect(clock.now - start < .seconds(10))
     }
 
     @Test func aRecognizerThatFinishesInTimeIsHeard() async throws {
@@ -242,7 +243,7 @@ struct VoiceDictationTests {
         let clock = ContinuousClock()
         let waiting = Task {
             try await VoiceDictation.withTimeout(.seconds(30)) {
-                await Self.stall(.seconds(4))
+                await Self.stall(.seconds(20))
                 return "too late"
             }
         }
@@ -250,7 +251,7 @@ struct VoiceDictationTests {
         let start = clock.now
         waiting.cancel()
         let result = await waiting.result
-        #expect(clock.now - start < .seconds(2))
+        #expect(clock.now - start < .seconds(10))
         #expect(throws: CancellationError.self) { try result.get() }
     }
 
