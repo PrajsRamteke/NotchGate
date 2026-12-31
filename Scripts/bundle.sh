@@ -74,9 +74,12 @@ else
     echo "→ Signing (ad-hoc)"
     [[ -z "${GITHUB_ACTIONS:-}" ]] || echo "::warning::No release signing identity: users must allow NotchGate's permissions again after this update. See Scripts/release-identity.sh."
 fi
-codesign --force "${SIGN[@]}" "$APP/Contents/MacOS/notchgate-hook" 2>/dev/null
-codesign --force "${SIGN[@]}" "$APP/Contents/MacOS/libNotchGateMedia.dylib" 2>/dev/null
-codesign --force "${SIGN[@]}" "$APP" 2>/dev/null
+for item in "$APP/Contents/MacOS/notchgate-hook" "$APP/Contents/MacOS/libNotchGateMedia.dylib" "$APP"; do
+    if ! output="$(codesign --force "${SIGN[@]}" "$item" 2>&1)"; then
+        echo "✗ Signing failed: $output" >&2
+        exit 1
+    fi
+done
 
 if [[ "${1:-}" == "--install" ]]; then
     # /Applications needs admin rights on some Macs; fall back to ~/Applications.

@@ -97,6 +97,14 @@ case "${1:-}" in
     security import "$WORK/identity.p12" -k "$KEYCHAIN" -P "$PASSWORD" -T /usr/bin/codesign >/dev/null
     # Let codesign use the key without a prompt.
     security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" >/dev/null
+    # macOS 26 and older only find an identity in a listed keychain, whatever `codesign
+    # --keychain` says. Only on GitHub's throwaway Macs: nobody's own list is touched.
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+        LISTED=("$KEYCHAIN")
+        while IFS= read -r line; do LISTED+=("$line"); done \
+            < <(security list-keychains -d user | sed -E 's/^ *"(.*)"$/\1/')
+        security list-keychains -d user -s "${LISTED[@]}"
+    fi
     ;;
 *)
     sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
