@@ -30,6 +30,11 @@ jobs:
         run: swift test
 
       - name: Build universal app
+        env:
+          # The fixed identity that lets macOS keep users' permissions across updates.
+          # Created and uploaded once by Scripts/release-identity.sh --setup.
+          NOTCHGATE_SIGNING_P12: ${{ secrets.NOTCHGATE_SIGNING_P12 }}
+          NOTCHGATE_SIGNING_PASSWORD: ${{ secrets.NOTCHGATE_SIGNING_PASSWORD }}
         run: NOTCHGATE_UNIVERSAL=1 Scripts/bundle.sh
 
       - name: Package

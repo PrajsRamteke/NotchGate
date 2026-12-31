@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds a release NotchGate.app into ./dist (ad-hoc signed).
+# Builds a release NotchGate.app into ./dist, signed with the release identity when
+# there is one (see Scripts/release-identity.sh), else ad-hoc.
 #
 #   Scripts/bundle.sh            # build dist/NotchGate.app
 #   Scripts/bundle.sh --install  # …and copy it to /Applications
@@ -55,14 +56,23 @@ else
     "$ROOT/Scripts/build-vsix.sh" "$APP/Contents/Resources/notchgate-bridge.vsix" >/dev/null
 fi
 
-# The dev build signs with a fixed local identity, so macOS keeps its Accessibility and
-# microphone permission across rebuilds (an ad-hoc signature changes with every build).
+# Signing with a fixed identity lets macOS keep the app's Accessibility, microphone and
+# folder permissions across builds: an ad-hoc signature changes with every one of them, so
+# each update looks like a new app and has to be allowed again.
 SIGN=(--sign -)
 if [[ -n "$DEV" ]] && KEYCHAIN="$("$ROOT/Scripts/dev-identity.sh")"; then
     SIGN=(--sign "NotchGate Dev" --keychain "$KEYCHAIN")
     echo "→ Signing (NotchGate Dev identity)"
+elif [[ -z "$DEV" ]] && "$ROOT/Scripts/release-identity.sh" --available; then
+    # A failure here stops the build: falling back to ad-hoc would reset users' permissions.
+    SIGNING_TMP="$(mktemp -d)"
+    trap 'security delete-keychain "$SIGNING_TMP/signing.keychain-db" 2>/dev/null; rm -rf "$SIGNING_TMP"' EXIT
+    "$ROOT/Scripts/release-identity.sh" --import "$SIGNING_TMP/signing.keychain-db"
+    SIGN=(--sign "NotchGate Release" --keychain "$SIGNING_TMP/signing.keychain-db")
+    echo "→ Signing (NotchGate Release identity)"
 else
     echo "→ Signing (ad-hoc)"
+    [[ -z "${GITHUB_ACTIONS:-}" ]] || echo "::warning::No release signing identity: users must allow NotchGate's permissions again after this update. See Scripts/release-identity.sh."
 fi
 codesign --force "${SIGN[@]}" "$APP/Contents/MacOS/notchgate-hook" 2>/dev/null
 codesign --force "${SIGN[@]}" "$APP/Contents/MacOS/libNotchGateMedia.dylib" 2>/dev/null

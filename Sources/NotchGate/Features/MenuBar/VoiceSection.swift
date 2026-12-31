@@ -72,7 +72,7 @@ struct VoiceSection: View {
             .pickerStyle(.menu)
             .labelsHidden()
             .controlSize(.small)
-            .fixedSize()
+            // Not `fixedSize`: the button is as wide as the longest language, wider than the menu has room for.
         }
         .settingRowPadding(isIndented: true)
     }

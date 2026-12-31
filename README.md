@@ -374,8 +374,8 @@ Allow it in **System Settings → Privacy & Security → Automation → NotchGat
 <summary>Notch Voice doesn't start or type anything</summary>
 
 Open **✦ → Notch Voice**: it lists any permission still missing. If Accessibility is
-already on for NotchGate but still shows as missing (macOS can forget it after an
-update), remove NotchGate from **System Settings → Privacy & Security → Accessibility**
+already on for NotchGate but still shows as missing (macOS forgets it once when updating
+from 2.24.0 or older, whose signature changed with every build), remove NotchGate from **System Settings → Privacy & Security → Accessibility**
 with **−** and add it again. To test speech recognition on its own, run
 `/Applications/NotchGate.app/Contents/MacOS/NotchGate --transcribe recording.m4a`
 (add `--language hi`, or another code, to try a language other than the one you picked).
@@ -401,5 +401,10 @@ make app    # build dist/NotchGate.app
 `make run` signs the dev app with a local "NotchGate Dev" identity, created once in its
 own keychain, so macOS keeps its Accessibility and microphone permission across
 rebuilds. `Scripts/dev-identity.sh --remove` deletes it.
+
+Releases are signed with a "NotchGate Release" identity for the same reason: users allow
+NotchGate once, and updates keep it. The maintainer creates it once with
+`Scripts/release-identity.sh --setup`, which stores it on their Mac and in the repository's
+GitHub Actions secrets. Keep a backup: a new identity means everyone has to allow NotchGate again.
 
 <sub>NotchGate is an independent project and is not affiliated with Anthropic.</sub>

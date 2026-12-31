@@ -227,7 +227,6 @@ private struct SoundPickerRow: View {
             .pickerStyle(.menu)
             .labelsHidden()
             .controlSize(.small)
-            .fixedSize()
             PreviewButton(help: "Listen") { SoundPlayer.preview(selection, volume: volume) }
                 .disabled(selection == .none)
                 .opacity(selection == .none ? 0.4 : 1)

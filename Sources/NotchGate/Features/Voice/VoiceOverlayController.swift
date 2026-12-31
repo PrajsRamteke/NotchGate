@@ -13,6 +13,10 @@ final class VoiceOverlayController {
     private weak var dictation: VoiceDictation?
     private var panel: NSPanel?
     private var hideTask: Task<Void, Never>?
+    /// Keeps the pill on whichever Space is in front. macOS takes a hidden window off Spaces as
+    /// full-screen apps come and go, and showing it again doesn't put it back: without this, the
+    /// pill ends up "shown" on a Space nobody is looking at.
+    private var stickySpace: StickySpace?
 
     init(dictation: VoiceDictation) {
         self.dictation = dictation
@@ -52,7 +56,7 @@ final class VoiceOverlayController {
             hideTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled else { return }
-                self?.panel?.orderOut(nil)
+                self?.hide()
             }
             return
         }
@@ -61,6 +65,14 @@ final class VoiceOverlayController {
         guard let panel, !panel.isVisible else { return }
         position(panel)
         panel.orderFrontRegardless()
+        if stickySpace == nil { stickySpace = StickySpace() }
+        stickySpace?.add(panel)
+    }
+
+    private func hide() {
+        panel?.orderOut(nil)
+        // Not pinned: only a new window is sure to join every Space, so the next pill gets one.
+        if stickySpace == nil { panel = nil }
     }
 
     /// Bottom centre of the screen you're working on (the one with the pointer), above the Dock.
